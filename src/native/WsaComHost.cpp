@@ -1,9 +1,28 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#include <stddef.h>
 #include <objbase.h>
 #include <sddl.h>
 #include <oleauto.h>
+
+// WsaComHost uses a custom entry point so the normal CRT startup is skipped.
+// Keep the two CRT helpers that MSVC may reference in the COM object local to
+// this small host. The COM implementation allocates objects with HeapAlloc
+// and placement new, so there is no CRT-owned allocation to release here.
+#pragma function(memset)
+extern "C" __declspec(noinline) void* __cdecl memset(void* destination, int value, size_t count)
+{
+    auto* bytes = static_cast<unsigned char*>(destination);
+    const auto fill = static_cast<unsigned char>(value);
+    while (count--)
+        *bytes++ = fill;
+    return destination;
+}
+
+extern "C" __declspec(noinline) void __cdecl free(void*)
+{
+}
 
 static constexpr GUID ClientClass = {0xe04ae257, 0xe3b5, 0x4a50, {0x83, 0x0f, 0x7c, 0xfb, 0x12, 0x4a, 0x86, 0x61}};
 static constexpr GUID ClientInterface = {0xbc35c837, 0x7915, 0x45de, {0xac, 0x1b, 0x7a, 0x74, 0x3a, 0xad, 0x71, 0x88}};
