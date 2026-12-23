@@ -73,7 +73,8 @@ jobs:
           cmake --build out/native --config Release --parallel 2
           if ($LASTEXITCODE) { throw 'Native CMake build failed' }
           Get-ChildItem out/native -Recurse -Include WsaComHost.exe,WsaDisplayPresent.dll | ForEach-Object {
-            Copy-Item -LiteralPath $_.FullName -Destination out/runtime/$_.Name
+            $destination = Join-Path -Path 'out/runtime' -ChildPath $_.Name
+            Copy-Item -LiteralPath $_.FullName -Destination $destination
           }
 
       - name: Validate runtime metadata and source Python
