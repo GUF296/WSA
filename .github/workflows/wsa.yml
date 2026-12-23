@@ -43,6 +43,16 @@ jobs:
             if (!(Test-Path -LiteralPath "out/runtime/$file")) { throw "Missing host component $file" }
           }
 
+      - name: Smoke-test managed host entry point
+        run: |
+          # The ARM64 self-contained host cannot execute on this x64 runner.
+          # Build the same managed entry point as AnyCPU for an argument-level
+          # smoke test, while keeping the published runtime ARM64-only.
+          dotnet build src/host/WsaGunyahHost.csproj --configuration Release -p:EnableWindowsTargeting=true -p:RuntimeIdentifier=win-x64 -p:SelfContained=false -p:UseAppHost=false -p:PlatformTarget=AnyCPU -o out/managed-check
+          if ($LASTEXITCODE) { throw 'Managed host smoke build failed' }
+          dotnet out/managed-check/WsaGunyahHost.dll --help
+          if ($LASTEXITCODE) { throw 'Managed host smoke test failed' }
+
       - name: Build WSA client and application-window projects
         run: |
           dotnet build src/client/WsaClient.csproj --configuration Release -p:EnableWindowsTargeting=true
@@ -81,11 +91,7 @@ jobs:
         run: |
           python -m compileall -q guest/boot tests tools/diagnostics src/driver
           if ($LASTEXITCODE) { throw 'Python source validation failed' }
-          # The published host is ARM64 and cannot execute on GitHub's x64
-          # Windows runner. Run the managed entry point with the runner's
-          # installed .NET host for the argument and assembly smoke test.
-          dotnet out/runtime/WsaGunyahHost.dll --help
-          if ($LASTEXITCODE) { throw 'Host startup check failed' }
+          if (!(Test-Path -LiteralPath out/runtime/WsaGunyahHost.dll)) { throw 'Host assembly was not produced' }
           if (!(Test-Path -LiteralPath out/runtime/WsaClient.exe)) { throw 'Client was not produced' }
           if (!(Test-Path -LiteralPath out/runtime/WsaDirectWindow.exe)) { throw 'Window was not produced' }
 
