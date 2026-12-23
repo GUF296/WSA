@@ -33,7 +33,8 @@ $libraries = foreach ($dll in $imports.Keys) {
 $cl = Join-Path $NativeMsvc 'bin\Hostarm64\arm64\cl.exe'
 $link = Join-Path $NativeMsvc 'bin\Hostarm64\arm64\link.exe'
 $includes = @("/I$NativeMsvc\include","/I$NativeKit\um","/I$NativeKit\shared","/I$NativeKit\ucrt")
-$source = Join-Path $PSScriptRoot 'WsaComHost.cpp'
+$sourceRoot = Split-Path (Split-Path $PSScriptRoot -Parent) -Parent
+$source = Join-Path $sourceRoot 'src/native/WsaComHost.cpp'
 $object = Join-Path $Scratch 'WsaComHost.obj'
 & $cl /nologo /c /O2 /GS- /GR- /Zl /W4 /std:c++17 @includes $source "/Fo$object"
 if ($LASTEXITCODE) { throw 'Could not compile the native WSA COM host.' }

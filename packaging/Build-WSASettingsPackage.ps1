@@ -14,6 +14,28 @@ param(
     [string] $NativeMsvc = (Join-Path $env:LOCALAPPDATA 'PianoGpuVerification\native-kit\msvc\VC\Tools\MSVC\14.44.35207')
 )
 $ErrorActionPreference = 'Stop'
+$sourceRoot = Split-Path $PSScriptRoot -Parent
+$compatRoot = Join-Path $sourceRoot 'tools/compat'
+$clientSource = Join-Path $sourceRoot 'src/client/WsaClient.cs'
+$clientSources = @(
+    $clientSource,
+    (Join-Path $sourceRoot 'src/client/WsaLoadingWindow.cs'),
+    (Join-Path $sourceRoot 'src/client/GuestBuild.cs'),
+    (Join-Path $sourceRoot 'src/shared/WsaAppWindows.cs'),
+    (Join-Path $sourceRoot 'src/shared/WsaWindowBrand.cs'),
+    (Join-Path $sourceRoot 'src/shared/WsaLaunchHandoff.cs'))
+$wpfReferences = 'PresentationCore','PresentationFramework','WindowsBase' | ForEach-Object {
+    '/reference:' + (Join-Path $env:WINDIR "Microsoft.NET\FrameworkArm64\v4.0.30319\WPF\$_.dll")
+}
+$wpfReferences += '/reference:' + (Join-Path $env:WINDIR 'Microsoft.NET\FrameworkArm64\v4.0.30319\System.Xaml.dll')
+$winmdReferences = 'Windows.UI','Windows.System','Windows.Foundation','Windows.ApplicationModel' | ForEach-Object {
+    '/reference:' + (Join-Path $env:WINDIR "System32\WinMetadata\$_.winmd")
+}
+$clientCompilerOptions = @('/platform:anycpu','/optimize+','/codepage:65001',
+    '/define:WSA_GUI,WSA_RUNTIME,WSA_GUEST_LAUNCH', '/reference:System.Web.Extensions.dll',
+    '/reference:System.ServiceProcess.dll', '/reference:System.Runtime.WindowsRuntime.dll',
+    '/reference:System.Runtime.dll', '/reference:System.Numerics.dll',
+    '/reference:System.Numerics.Vectors.dll') + $wpfReferences + $winmdReferences
 $identity = 'GunyahWsa.Settings'
 $sdk = Join-Path $KitBin 'arm64'
 $compiler = Join-Path $env:WINDIR 'Microsoft.NET\FrameworkArm64\v4.0.30319\csc.exe'
@@ -83,8 +105,8 @@ try {
         }
     } else {
         $commandName = 'GunyahWsaClient.exe'
-        Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'Invoke-WSAClient.ps1'),
-            (Join-Path $PSScriptRoot 'Get-WSASettingsPackage.ps1') -Destination $client
+        Copy-Item -LiteralPath (Join-Path $compatRoot 'Invoke-WSAClient.ps1'),
+            (Join-Path $compatRoot 'Get-WSASettingsPackage.ps1') -Destination $client
     }
 
     [xml]$originalManifest = Get-Content -LiteralPath (Join-Path $originalPath 'AppxManifest.xml') -Raw
@@ -275,15 +297,15 @@ try {
     & "$sdk\makepri.exe" new /pr $resourceSource /cf $config /in $identity /of (Join-Path $stage 'resources.pri')
     if ($LASTEXITCODE) { throw 'Could not index the original SettingsApp resources for the test package.' }
     if (!$CompiledRuntime) {
-        & $compiler /nologo /target:winexe "/out:$client\WsaClient.exe" (Join-Path $PSScriptRoot 'WsaClient.cs')
+        & $compiler /nologo @clientCompilerOptions /target:winexe "/out:$client\WsaClient.exe" @clientSources
         if ($LASTEXITCODE) { throw 'Could not compile the WSA client.' }
-        & $compiler /nologo /target:exe "/out:$client\$commandName" (Join-Path $PSScriptRoot 'WsaClient.cs')
+        & $compiler /nologo @clientCompilerOptions /target:exe "/out:$client\$commandName" @clientSources
         if ($LASTEXITCODE) { throw 'Could not compile the WSA command line client.' }
     }
     if ($IncludeSettingsBroker) {
         $nativeBuild = @{ Output=(Join-Path $client 'WsaComHost.exe'); Scratch=$work
                           LlvmBin=$LlvmBin; NativeKit=$NativeKit; NativeMsvc=$NativeMsvc }
-        & (Join-Path $PSScriptRoot 'Build-WSAComHost.ps1') @nativeBuild
+        & (Join-Path $compatRoot 'Build-WSAComHost.ps1') @nativeBuild
     }
     & "$sdk\makeappx.exe" pack /d $stage /p $destination
     if ($LASTEXITCODE) { throw 'The Windows SDK rejected the Settings test package.' }

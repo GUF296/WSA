@@ -154,3 +154,25 @@ jobs:
           if ($forbidden) { $forbidden | ForEach-Object FullName; throw 'Forbidden binary or private input is committed' }
           if (!(Test-Path -LiteralPath README.md) -or !(Test-Path -LiteralPath packaging/Build-WSASettingsPackage.ps1)) { throw 'WSA project layout is incomplete' }
           Get-ChildItem src,guest,graphics,packaging,tests | Select-Object FullName | Out-Host
+
+      - name: Compile Android virtual-display helper
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $android = 'android-all-17-robolectric-16653203.jar'
+          $r8 = 'r8-8.9.35.jar'
+          curl.exe -fsSL --retry 3 -o $android 'https://repo.maven.apache.org/maven2/org/robolectric/android-all/17-robolectric-16653203/android-all-17-robolectric-16653203.jar'
+          if ($LASTEXITCODE -or (Get-FileHash $android).Hash -ne '60f983b8bf180fa0790596c22a130c79ecf18b6d991b719de23100d4d6ff61a1') { throw 'Android API jar digest mismatch' }
+          curl.exe -fsSL --retry 3 -o $r8 'https://dl.google.com/dl/android/maven2/com/android/tools/r8/8.9.35/r8-8.9.35.jar'
+          if ($LASTEXITCODE -or (Get-FileHash $r8).Hash -ne '204b2fc2b0f4e888dc0ef748b58090def1bf4185068d36abbb94841dbc7107a8') { throw 'R8 digest mismatch' }
+          New-Item -ItemType Directory -Path out/android/classes -Force | Out-Null
+          javac.exe --release 11 -cp $android -d out/android/classes guest/android/WsaDirectDisplay.java
+          if ($LASTEXITCODE) { throw 'Android Java helper compilation failed' }
+          java.exe -cp $r8 com.android.tools.r8.D8 --lib $android --min-api 34 --output out/android out/android/classes/WsaDirectDisplay.class
+          if ($LASTEXITCODE -or !(Test-Path -LiteralPath out/android/classes.dex)) { throw 'Android DEX conversion failed' }
+
+      - name: Upload source validation artifact
+        uses: actions/upload-artifact@v6
+        with:
+          name: wsa-source-validation
+          path: out/android/classes.dex
+          if-no-files-found: error

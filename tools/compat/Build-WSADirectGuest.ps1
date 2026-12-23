@@ -10,6 +10,8 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+$sourceRoot = Split-Path (Split-Path $PSScriptRoot -Parent) -Parent
+$androidRoot = Join-Path $sourceRoot 'guest/android'
 $AndroidJar = (Get-Item -LiteralPath $AndroidJar).FullName
 $R8 = (Get-Item -LiteralPath $R8).FullName
 $AndroidLibraryDirectory = (Get-Item -LiteralPath $AndroidLibraryDirectory).FullName
@@ -31,7 +33,7 @@ try {
       '#define JNIIMPORT','typedef int jint;','typedef long long jlong;','typedef signed char jbyte;') |
         Set-Content -LiteralPath (Join-Path $include 'jni_md.h') -Encoding ascii
 
-    & $javac --release 11 -cp $AndroidJar -d $classes (Join-Path $PSScriptRoot 'WsaDirectDisplay.java')
+    & $javac --release 11 -cp $AndroidJar -d $classes (Join-Path $androidRoot 'WsaDirectDisplay.java')
     if ($LASTEXITCODE) { throw 'Could not compile the Android display helper.' }
     $jar = Join-Path $work 'DirectDisplay.jar'
     & $java -cp $R8 com.android.tools.r8.D8 --lib $AndroidJar --min-api 34 --output $jar (Join-Path $classes 'WsaDirectDisplay.class')
@@ -56,7 +58,7 @@ try {
         $libs += 'libmediandk.so'
     }
     $paths = $libs | ForEach-Object { (Get-Item -LiteralPath (Join-Path $AndroidLibraryDirectory $_)).FullName }
-    & (Join-Path $LlvmBin 'clang.exe') --target=aarch64-linux-android34 -std=c17 -O2 -fPIC -ffreestanding -fno-stack-protector -Wall -Wextra -Werror @defines "-I$include" "-I$jdk\include" -c (Join-Path $PSScriptRoot 'WsaDirectDisplay.c') -o $object
+    & (Join-Path $LlvmBin 'clang.exe') --target=aarch64-linux-android34 -std=c17 -O2 -fPIC -ffreestanding -fno-stack-protector -Wall -Wextra -Werror @defines "-I$include" "-I$jdk\include" -c (Join-Path $androidRoot 'WsaDirectDisplay.c') -o $object
     if ($LASTEXITCODE) { throw 'Could not compile the Android ARM64 JNI helper.' }
     $library = Join-Path $work 'libwsadirect.so'
     & (Join-Path $LlvmBin 'ld.lld.exe') -shared --no-undefined -soname libwsadirect.so -o $library $object @paths
