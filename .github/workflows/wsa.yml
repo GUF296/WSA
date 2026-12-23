@@ -1,0 +1,156 @@
+name: WSA Gunyah build
+
+on:
+  push:
+    branches:
+      - wsa/gunyah-test
+      - wsa/**
+    paths:
+      - '**'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  DOTNET_NOLOGO: '1'
+  DOTNET_CLI_TELEMETRY_OPTOUT: '1'
+
+jobs:
+  windows-runtime:
+    name: Build WSA Windows runtime
+    runs-on: windows-latest
+    timeout-minutes: 25
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: Set up .NET
+        uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: '8.0.x'
+
+      - name: Publish ARM64 Gunyah host
+        run: |
+          dotnet publish src/host/WsaGunyahHost.csproj --configuration Release --runtime win-arm64 --self-contained true -o out/runtime
+          if ($LASTEXITCODE) { throw 'WsaGunyahHost publish failed' }
+          foreach ($file in 'WsaGunyahHost.exe','coreclr.dll','hostfxr.dll','hostpolicy.dll') {
+            if (!(Test-Path -LiteralPath "out/runtime/$file")) { throw "Missing host component $file" }
+          }
+
+      - name: Build WSA client and application-window projects
+        run: |
+          dotnet build src/client/WsaClient.csproj --configuration Release -p:EnableWindowsTargeting=true
+          if ($LASTEXITCODE) { throw 'WsaClient build failed' }
+          dotnet build src/cli/WsaCli.csproj --configuration Release -p:EnableWindowsTargeting=true
+          if ($LASTEXITCODE) { throw 'WsaCli build failed' }
+          dotnet build src/window/WsaDirectWindow.csproj --configuration Release -p:EnableWindowsTargeting=true
+          if ($LASTEXITCODE) { throw 'WsaDirectWindow build failed' }
+          dotnet build src/adb/WsaAdbBridge.csproj --configuration Release -p:EnableWindowsTargeting=true
+          if ($LASTEXITCODE) { throw 'WsaAdbBridge build failed' }
+          $desktop = @{
+            'src/client/bin/Release/net48/WsaClient.exe' = 'out/runtime/WsaClient.exe'
+            'src/client/bin/Release/net48/WsaClient.exe.config' = 'out/runtime/WsaClient.exe.config'
+            'src/cli/bin/Release/net48/WsaCli.exe' = 'out/runtime/WsaCli.exe'
+            'src/window/bin/Release/net48/WsaDirectWindow.exe' = 'out/runtime/WsaDirectWindow.exe'
+            'src/window/bin/Release/net48/WsaDirectWindow.exe.config' = 'out/runtime/WsaDirectWindow.exe.config'
+            'src/adb/bin/Release/net48/WsaAdbBridge.exe' = 'out/runtime/WsaAdbBridge.exe'
+          }
+          foreach ($item in $desktop.GetEnumerator()) {
+            if (!(Test-Path -LiteralPath $item.Key)) { throw "Missing desktop output $($item.Key)" }
+            Copy-Item -LiteralPath $item.Key -Destination $item.Value
+          }
+
+      - name: Build native COM and presentation helpers
+        run: |
+          cmake -S src/native -B out/native -A ARM64 -DCMAKE_BUILD_TYPE=Release
+          if ($LASTEXITCODE) { throw 'Native CMake configure failed' }
+          cmake --build out/native --config Release --parallel 2
+          if ($LASTEXITCODE) { throw 'Native CMake build failed' }
+          Get-ChildItem out/native -Recurse -Include WsaComHost.exe,WsaDisplayPresent.dll | ForEach-Object {
+            Copy-Item -LiteralPath $_.FullName -Destination out/runtime/$_.Name
+          }
+
+      - name: Validate runtime metadata and source Python
+        run: |
+          python -m compileall -q guest/boot tests tools/diagnostics src/driver
+          if ($LASTEXITCODE) { throw 'Python source validation failed' }
+          & out/runtime/WsaGunyahHost.exe --help
+          if ($LASTEXITCODE) { throw 'Host startup check failed' }
+          if (!(Test-Path -LiteralPath out/runtime/WsaClient.exe)) { throw 'Client was not produced' }
+          if (!(Test-Path -LiteralPath out/runtime/WsaDirectWindow.exe)) { throw 'Window was not produced' }
+
+      - name: Upload WSA runtime
+        uses: actions/upload-artifact@v6
+        with:
+          name: wsa-gunyah-windows-runtime-arm64
+          path: out/runtime
+          if-no-files-found: error
+
+  driver:
+    name: Build unsigned ARM64 WSA driver
+    runs-on: windows-latest
+    timeout-minutes: 20
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: Prepare MSVC, SDK and WDK
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.ARM64 -property installationPath
+          $msvc = Get-ChildItem "$vs\VC\Tools\MSVC" -Directory | Where-Object { Test-Path "$($_.FullName)\bin\Hostx64\arm64\cl.exe" } | Sort-Object Name -Descending | Select-Object -First 1
+          if (!$msvc) { throw 'MSVC ARM64 cross compiler is missing' }
+          "MSVC_ROOT=$($msvc.FullName)" >> $env:GITHUB_ENV
+          function Get-WdkArchive($version, $path, $digest) {
+            curl.exe -fsSL --retry 3 -o $path "https://api.nuget.org/v3-flatcontainer/microsoft.windows.wdk.arm64/$version/microsoft.windows.wdk.arm64.$version.nupkg"
+            if ($LASTEXITCODE -or (Get-FileHash $path).Hash -ne $digest) { throw "Invalid WDK $version" }
+          }
+          Get-WdkArchive '10.0.26100.6584' 'wdk.zip' 'e705b2a63eab891def8f98087666f93e8f21da8e3b5def81a624b83fef5bdae9'
+          Get-WdkArchive '10.0.28000.3231' 'aux.zip' 'c91f748d805909294c6d83e3ce921bbd86e090cbcfe2673695b10b4e7cb3eb14'
+          $shared = "${env:ProgramFiles(x86)}\Windows Kits\10\Include\10.0.26100.0\shared"
+          New-Item -ItemType Directory -Path wdk/c/Include/10.0.26100.0 -Force | Out-Null
+          Copy-Item -LiteralPath $shared -Destination wdk/c/Include/10.0.26100.0/shared -Recurse
+          Expand-Archive -LiteralPath wdk.zip -DestinationPath wdk -Force
+
+      - name: Build and audit unsigned driver
+        run: |
+          python src/driver/build.py --gpu-instance --unsigned --msvc "$env:MSVC_ROOT" --wdk wdk/c --aux-wdk aux.zip --out out/driver
+          if ($LASTEXITCODE) { throw 'Driver build failed' }
+          $report = Get-Content out/driver/Build.json -Raw | ConvertFrom-Json
+          if ($report.SignedDriverSha256) { throw 'CI driver must remain unsigned' }
+
+      - name: Upload unsigned driver audit
+        uses: actions/upload-artifact@v6
+        with:
+          name: wsa-gunyah-driver-unsigned-arm64
+          path: out/driver
+          if-no-files-found: error
+
+  source-tests:
+    name: Validate WSA source and packaging boundaries
+    runs-on: windows-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Check forbidden runtime inputs
+        run: |
+          $forbidden = Get-ChildItem -Recurse -File -Force | Where-Object { $_.Name -match '\.(raw|img|pgv|apk|msix|appx|pfx|p12|pem|key|cer|crt|der|jks|keystore|dll|exe|sys)$' }
+          if ($forbidden) { $forbidden | ForEach-Object FullName; throw 'Forbidden binary or private input is committed' }
+          if (!(Test-Path -LiteralPath README.md) -or !(Test-Path -LiteralPath packaging/Build-WSASettingsPackage.ps1)) { throw 'WSA project layout is incomplete' }
+          Get-ChildItem src,guest,graphics,packaging,tests | Select-Object FullName | Out-Host

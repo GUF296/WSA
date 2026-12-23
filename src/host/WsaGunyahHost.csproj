@@ -1,0 +1,19 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net8.0-windows</TargetFramework>
+    <RuntimeIdentifier>win-arm64</RuntimeIdentifier>
+    <PlatformTarget>ARM64</PlatformTarget>
+    <EnableWindowsTargeting>true</EnableWindowsTargeting>
+    <ImplicitUsings>disable</ImplicitUsings>
+    <Nullable>disable</Nullable>
+    <AssemblyName>WsaGunyahHost</AssemblyName>
+    <RootNamespace>Piano.Wsa.Host</RootNamespace>
+    <PublishSingleFile>false</PublishSingleFile>
+    <AssemblyTitle>Windows Subsystem for Android</AssemblyTitle>
+    <AssemblyProduct>Windows Subsystem for Android</AssemblyProduct>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="../shared/WsaDirectFrame.cs" Link="WsaDirectFrame.cs" />
+  </ItemGroup>
+</Project>

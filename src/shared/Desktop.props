@@ -1,0 +1,23 @@
+<Project>
+  <PropertyGroup>
+    <TargetFramework>net48</TargetFramework>
+    <OutputType>WinExe</OutputType>
+    <ApplicationManifest>$(MSBuildThisFileDirectory)WsaWindow.manifest</ApplicationManifest>
+    <AppConfig>$(MSBuildThisFileDirectory)WsaWindow.exe.config</AppConfig>
+    <DefineConstants>$(DefineConstants);WSA_RUNTIME;WSA_GUEST_LAUNCH</DefineConstants>
+    <ApplicationIcon Condition="Exists('$(MSBuildThisFileDirectory)../../assets/app.ico')">$(MSBuildThisFileDirectory)../../assets/app.ico</ApplicationIcon>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="$(MSBuildThisFileDirectory)WsaAppWindows.cs" Link="Shared/WsaAppWindows.cs"/>
+    <Reference Include="System.Web.Extensions"/>
+    <Reference Include="System.ServiceProcess"/>
+  </ItemGroup>
+  <ItemGroup Condition="'$(MSBuildProjectName)' != 'WsaCli'">
+    <Compile Include="$(MSBuildThisFileDirectory)WsaWindowBrand.cs" Link="Shared/WsaWindowBrand.cs"/>
+    <Compile Include="$(MSBuildThisFileDirectory)WsaLaunchHandoff.cs" Link="Shared/WsaLaunchHandoff.cs"/>
+    <Reference Include="PresentationCore"/>
+    <Reference Include="PresentationFramework"/>
+    <Reference Include="WindowsBase"/>
+    <Reference Include="System.Xaml"/>
+  </ItemGroup>
+</Project>

@@ -1,0 +1,109 @@
+--- a/host/vulkan/vk_common_operations.cpp
++++ b/host/vulkan/vk_common_operations.cpp
+@@ -2203,6 +2203,77 @@ struct ProducerTest {
+         posted = copied = 0;
+     }
+ 
++    // Run on a new, undisplayed ColorBuffer. Compare the old canonical round
++    // trip with one consumer copy and a same-allocation reacquire. The pitched
++    // destination stands in for a second device's mapped staging allocation.
++    void verifyLease(VkEmulation& emu, uint32_t id, uint32_t w, uint32_t h,
++                     const WindowProducer& p, uint32_t red) {
++        if (emu.windowProducerRequested(id) || p.tiling != VK_IMAGE_TILING_LINEAR ||
++            p.lazyRead || !VkEmulation::ahbLeaseEnabled()) GFXSTREAM_FATAL("Bad AHB test input");
++        const size_t stride = size_t(w) * 4 + 12;
++        std::vector<uint8_t> consumer(stride * h, 0x55);
++        const auto check = [&]() {
++            for (uint32_t y = 0; y < h; ++y) {
++                const auto* row = reinterpret_cast<const uint32_t*>(consumer.data() + y * stride);
++                for (uint32_t x = 0; x < w; ++x)
++                    if (row[x] != (0xff5c4400u | red)) GFXSTREAM_FATAL("Bad handoff pixel");
++                for (uint32_t x = w; x < w + 3; ++x)
++                    if (row[x] != 0x55555555u) GFXSTREAM_FATAL("AHB padding was overwritten");
++            }
++        };
++        const auto read = [&]() {
++            return emu.syncLinearColorBuffer(id,w,h,consumer.data(),stride,false);
++        };
++        const auto take = [&](VkImage image, VkDeviceMemory memory, void* ptr, size_t pitch) {
++            return emu.reacquireStagedProducer(id,w,h,device,image,VK_NULL_HANDLE,memory,ptr,pitch);
++        };
++        if (emu.publishWindowProducer(id,w,h,p) ||
++            !emu.publishWindowProducer(id,w,h,p,true) || emu.windowProducerRequested(id) ||
++            take(VK_NULL_HANDLE,p.memory,p.pixels,p.pitch) ||
++            take(p.image,VK_NULL_HANDLE,p.pixels,p.pitch) ||
++            take(p.image,p.memory,consumer.data(),p.pitch) ||
++            take(p.image,p.memory,p.pixels,p.pitch + 4) ||
++            emu.reacquireStagedProducer(id,w+1,h,device,p.image,VK_NULL_HANDLE,p.memory,p.pixels,p.pitch) ||
++            !read()) GFXSTREAM_FATAL("Bad AHB lease admission");
++        check();
++        if (!take(p.image,p.memory,p.pixels,p.pitch) || read() ||
++            take(p.image,p.memory,p.pixels,p.pitch)) GFXSTREAM_FATAL("Stale AHB lease");
++        if (!emu.publishWindowProducer(id,w,h,p,true)) GFXSTREAM_FATAL("AHB republish failed");
++        emu.retireWindowProducer(device,VK_NULL_HANDLE,p.memory);
++        std::fill(consumer.begin(),consumer.end(),0x55);
++        if (!read()) GFXSTREAM_FATAL("Missing AHB pixels after retirement");
++        check();
++        // Interleave both orders to avoid charging all cold accesses to one path.
++        using Clock = std::chrono::steady_clock;
++        const auto sample = [&](bool lease) {
++            const auto begin = Clock::now();
++            if (lease) {
++                if (!emu.publishWindowProducer(id,w,h,p,true) || !read() ||
++                    !take(p.image,p.memory,p.pixels,p.pitch)) GFXSTREAM_FATAL("AHB transaction failed");
++            } else {
++                if (!emu.syncLinearColorBuffer(id,w,h,p.pixels,p.pitch,true) || !read() ||
++                    !emu.syncLinearColorBuffer(id,w,h,p.pixels,p.pitch,false))
++                    GFXSTREAM_FATAL("AHB control transaction failed");
++            }
++            return std::chrono::duration<double,std::micro>(Clock::now()-begin).count();
++        };
++        double control = 0, leased = 0;
++        const int trials = 12;
++        for (int i = -2; i < trials; ++i) {
++            const double a = sample((i & 1) != 0);
++            const double b = sample((i & 1) == 0);
++            if (i >= 0) {
++                control += (i & 1) ? b : a;
++                leased += (i & 1) ? a : b;
++            }
++        }
++        check();
++        if (!emu.syncLinearColorBuffer(id,w,h,p.pixels,p.pitch,true))
++            GFXSTREAM_FATAL("AHB restoration failed");
++        GFXSTREAM_INFO("WSA AHB check id=%u size=%ux%u n=%d controlUs=%.2f leaseUs=%.2f savedBytes=%llu",
++            id,w,h,trials,control/trials,leased/trials,(unsigned long long)w*h*8);
++    }
++
+     void frame(VkEmulation& emu, uint32_t id, uint32_t w, uint32_t h) {
+         if (width != w || height != h) {
+             clear(emu, gfxstream::base::getEnvironmentVariable("WSA_TEST_ROTATE_BUFFERS") == "1");
+@@ -2266,6 +2337,8 @@ struct ProducerTest {
+         VK_CHECK(vk.vkResetFences(device,1,&fence));
+         VK_CHECK(vk.vkQueueSubmit(queue,1,&si,fence));
+         VK_CHECK(vk.vkWaitForFences(device,1,&fence,VK_TRUE,5000000000ULL));
++        if (!src.ticks && !src.optimalMemory && VkEmulation::ahbLeaseEnabled())
++            verifyLease(emu,id,w,h,p,red);
+         const auto readsBefore = reads.load();
+         const bool direct = emu.publishWindowProducer(id,w,h,p);
+         if (direct) {
+@@ -2307,6 +2380,19 @@ struct ProducerTest {
+                 GFXSTREAM_FATAL("Expected exactly one materialization across all test reads");
+             GFXSTREAM_INFO("WSA probe RGBA, padded rows and retirement verified id=%u %ux%u lazy=%d",id,w,h,lazy);
+             if (direct && !emu.publishWindowProducer(id,w,h,p)) GFXSTREAM_FATAL("WSA republish failed");
++            if (direct && lazy && VkEmulation::ahbLeaseEnabled()) {
++                if (!emu.reacquireStagedProducer(id,w,h,device,src.linear,p.image,p.memory,p.pixels,p.pitch) ||
++                    reads.load() != readsBefore + 2 ||
++                    emu.syncLinearColorBuffer(id,w,h,read.data(),pitch,false))
++                    GFXSTREAM_FATAL("Deferred AHB reacquire failed");
++                for (uint32_t y=0; y<h; ++y) {
++                    const auto* row = reinterpret_cast<const uint32_t*>(p.pixels + y*p.pitch);
++                    for (uint32_t x=0; x<w; ++x)
++                        if (row[x] != (0xff5c4400u | red)) GFXSTREAM_FATAL("Deferred AHB pixel mismatch");
++                }
++                if (!emu.publishWindowProducer(id,w,h,p)) GFXSTREAM_FATAL("AHB republish failed");
++                GFXSTREAM_INFO("WSA deferred AHB reacquire verified id=%u",id);
++            }
+         }
+     }
+ };

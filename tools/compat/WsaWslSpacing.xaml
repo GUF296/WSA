@@ -1,0 +1,5 @@
+<!-- Adapted from microsoft/WSL src/windows/wslsettings/Styles/Thickness.xaml. See LICENSE.WslUi.txt. -->
+<ResourceDictionary xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+                    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
+    <Thickness x:Key="MediumLeftRightMargin">24,0,24,0</Thickness>
+</ResourceDictionary>

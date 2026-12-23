@@ -1,0 +1,9 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <Import Project="../shared/Desktop.props"/>
+  <PropertyGroup>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="../shared/WsaDirectFrame.cs" Link="Shared/WsaDirectFrame.cs"/>
+  </ItemGroup>
+</Project>

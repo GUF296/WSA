@@ -1,0 +1,727 @@
+--- a/host/vulkan/color_buffer_vk.h
++++ b/host/vulkan/color_buffer_vk.h
+@@ -56,11 +56,20 @@
+         bool optimal = false;
+     };
+     static constexpr VkDeviceSize maxBytes = 128ull << 20;
+-    static constexpr unsigned maxEntries = 16;
++    static constexpr unsigned maxEntries = 24;
+     Block available[maxEntries] = {};
+     unsigned count = 0;
+     VkDeviceSize idleBytes = 0;
++    VkDeviceSize budget = maxBytes;
+     uint64_t hits = 0, misses = 0;
++
++    // Grow only after a real direct-window hit. The budget limits idle
++    // blocks, not guest RAM. Smaller windows keep the original 128 MiB.
++    void noteWindow(uint32_t w, uint32_t h) {
++        const VkDeviceSize need = static_cast<VkDeviceSize>(w) * h * 4 * 12;
++        constexpr VkDeviceSize cap = 384ull << 20;
++        if (need > budget) budget = need < cap ? need : cap;
++    }
+ 
+     // No sharing between image classes, device-address or dedicated memory.
+     static bool ordinary(const VkMemoryAllocateInfo& ai) {
+@@ -87,8 +96,8 @@
+     }
+ 
+     bool offer(Block block) {
+-        if (!block.memory || !block.capacity || block.capacity > maxBytes ||
+-            count == maxEntries || idleBytes > maxBytes - block.capacity) return false;
++        if (!block.memory || !block.capacity || block.capacity > budget ||
++            count == (budget > maxBytes ? maxEntries : 16u) || idleBytes > budget - block.capacity) return false;
+         available[count++] = block;
+         idleBytes += block.capacity;
+         return true;
+@@ -105,7 +114,7 @@
+ 
+     void put(VkDevice device, PFN_vkFreeMemory freeMemory, Block block) {
+         if (!block.memory) return;
+-        if (!block.capacity || block.capacity > maxBytes) {
++        if (!block.capacity || block.capacity > budget) {
+             freeMemory(device, block.memory, nullptr);
+             return;
+         }
+@@ -134,6 +143,31 @@
+     size_t pitch = 0;
+     VkImageTiling tiling = VK_IMAGE_TILING_LINEAR;
+     VkImageLayout layout = VK_IMAGE_LAYOUT_GENERAL;
++    // Host-only function pointer. The backing belongs to this device and
++    // is pinned by the same lease as image, even if the guest frees memory.
++    PFN_vkCopyImageToMemoryEXT lazyRead = nullptr;
++
++    bool ensurePixels(size_t row, uint32_t height) {
++        if (!lazyRead) return true;
++        if (!pixels || pitch < row || !row || !height || ((pitch | row) & 3u) ||
++            pitch / 4 > UINT32_MAX || row / 4 > UINT32_MAX || layout != VK_IMAGE_LAYOUT_GENERAL)
++            return false;
++        const VkImageToMemoryCopyEXT region = {
++            .sType = VK_STRUCTURE_TYPE_IMAGE_TO_MEMORY_COPY_EXT,
++            .pHostPointer = pixels,
++            .memoryRowLength = static_cast<uint32_t>(pitch / 4),
++            .memoryImageHeight = height,
++            .imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
++            .imageExtent = {static_cast<uint32_t>(row / 4), height, 1},
++        };
++        const VkCopyImageToMemoryInfoEXT ci = {
++            .sType = VK_STRUCTURE_TYPE_COPY_IMAGE_TO_MEMORY_INFO_EXT,
++            .srcImage = image, .srcImageLayout = layout, .regionCount = 1, .pRegions = &region,
++        };
++        if (lazyRead(device, &ci) != VK_SUCCESS) return false;
++        lazyRead = nullptr;
++        return true;
++    }
+ };
+ 
+ 
+@@ -151,14 +185,23 @@
+ 
+     // Readback, device teardown and fallback need a stable independent copy.
+     // A new full write to this ColorBuffer can instead discard the old frame.
+-    void detachLocked(bool preserve) {
++    bool detachLocked(bool preserve) {
+         if (preserve && producer.image) {
++            finishLocked();
++            if (!producer.ensurePixels(row, height)) {
++                // A failed readback must never be mistaken for last frame's pixels.
++                producer = {};
++                posted = false;
++                replacing = true;
++                return false;
++            }
+             for (uint32_t y = 0; y < height; ++y) {
+                 std::memcpy(canonical + y * pitch, producer.pixels + y * producer.pitch, row);
+             }
+         }
+         producer = {};
+         posted = false;
++        return true;
+     }
+ 
+     void finishLocked() {
+--- a/host/vulkan/vk_common_operations.h
++++ b/host/vulkan/vk_common_operations.h
+@@ -247,6 +247,7 @@
+                                   uint32_t width, uint32_t height);
+     void removePresentWindow(FBNativeWindowType window);
+     static bool producerWindowsEnabled();
++    bool windowProducerRequested(uint32_t id);
+     bool publishWindowProducer(uint32_t id, uint32_t width, uint32_t height,
+                                const WindowProducer& producer);
+     void retireWindowProducer(VkDevice device, VkImage image, VkDeviceMemory memory,
+@@ -429,6 +430,7 @@
+         uint32_t currentQueueFamilyIndex = VK_QUEUE_FAMILY_EXTERNAL;
+ #ifdef _WIN32
+         VkDeviceSize linearRowPitch = 0, linearOffset = 0;
++        VkDeviceSize reusableMappedBytes = 0;
+         std::shared_ptr<MappedImageAccess> linearLock;
+ #endif
+ 
+@@ -828,6 +830,9 @@
+     // Linux: dmabuf
+     std::unordered_map<uint32_t, ColorBufferInfo> mColorBuffers GUARDED_BY(mMutex);
+ #ifdef _WIN32
++    // Only non-dedicated, host-private allocations may be pooled. Borrowed
++    // images, native handles and host mappings never outlive the ColorBuffer.
++    StagedImagePool mMappedPool GUARDED_BY(mMutex);
+     // Bytes from the last complete CPU upload to private Windows ColorBuffers.
+     std::unordered_map<uint32_t, std::vector<uint8_t>> mColorBufferReadbackCache GUARDED_BY(mMutex);
+ #endif
+--- a/host/vulkan/vk_common_operations.cpp
++++ b/host/vulkan/vk_common_operations.cpp
+@@ -1690,6 +1690,9 @@
+             mDvk->vkFreeCommandBuffers(mDevice, mCommandPool, 1, &cb);
+         }
+ 
++#ifdef _WIN32
++        mMappedPool.clear(mDevice, mDvk->vkFreeMemory);
++#endif
+         mStaging.destroy(mDvk, mDevice);
+ 
+         mDvk->vkDestroyFence(mDevice, mCommandBufferFence, nullptr);
+@@ -2012,6 +2015,14 @@
+     return enabled;
+ }
+ 
++bool VkEmulation::windowProducerRequested(uint32_t id) {
++    std::lock_guard<std::mutex> lock(mMutex);
++    auto* info = gfxstream::base::find(mColorBuffers, id);
++    if (!info || !info->linearLock) return false;
++    std::lock_guard<std::mutex> lease(info->linearLock->mutex);
++    return info->linearLock->requested && !info->linearLock->retired;
++}
++
+ bool VkEmulation::publishWindowProducer(uint32_t id, uint32_t width, uint32_t height,
+                                          const WindowProducer& p) {
+     if (!producerWindowsEnabled() || !p.instance || !p.physical || !p.device || !p.queue ||
+@@ -2023,13 +2034,13 @@
+     // A resize replaces the whole Android BufferQueue. The first release
+     // of each new id would otherwise present on mDevice, tearing down the
+     // producer swapchain even when the submitting device never changed.
+-    // A matching live window only permits retaining the completed linear
+-    // image. It does not associate an id with a window or issue a present.
++    // Retain a completed linear image or a deferred AHB on a matching
++    // producer queue. The viewer still selects the id to present.
+     // Unconsumed images still materialize on readback/reuse in detachLocked.
+     static const bool reuse = gfxstream::base::getEnvironmentVariable(
+         "GFXSTREAM_GUNYAH_REUSE_WINDOW") == "1";
+     bool warm = false;
+-    if (reuse && p.tiling == VK_IMAGE_TILING_LINEAR) {
++    if (reuse && (p.tiling == VK_IMAGE_TILING_LINEAR || p.lazyRead)) {
+         // Take a snapshot before acquiring the ColorBuffer or image locks.
+         // A queue release must never block on a concurrent window teardown.
+         std::unique_lock<std::mutex> windows(mWindowMutex, std::try_to_lock);
+@@ -2042,8 +2053,16 @@
+                     break;
+                 }
+                 RECT client{};
+-                if (GetClientRect(hwnd, &client) && client.right == static_cast<LONG>(width) &&
+-                    client.bottom == static_cast<LONG>(height)) {
++                if (!GetClientRect(hwnd, &client) || client.right <= 0 || client.bottom <= 0)
++                    continue;
++                // During a scaled resize neither the old frame nor the new
++                // client area has the new source dimensions. Keep this queue
++                // until the viewer selects its actual buffer for the new size.
++                const bool resizing = target.surface &&
++                    (target.surface->getWidth() != static_cast<uint32_t>(client.right) ||
++                     target.surface->getHeight() != static_cast<uint32_t>(client.bottom));
++                if (resizing || (client.right == static_cast<LONG>(width) &&
++                                 client.bottom == static_cast<LONG>(height))) {
+                     warm = true;
+                     break;
+                 }
+@@ -2082,7 +2101,8 @@
+         // Already posted full frames can be dropped when a fenced replacement
+         // is submitted. A late reader must never get an old canonical image.
+         access.replacing = overwrite && access.posted;
+-        access.detachLocked(!access.replacing);
++        if (!access.detachLocked(!access.replacing))
++            GFXSTREAM_ERROR("WSA producer readback failed during retirement.");
+     };
+     // An acquire or render submission knows the ColorBuffer. Avoid taking
+     // locks on unrelated windows on every frame. Only teardown needs a scan.
+@@ -2241,7 +2261,7 @@
+             return true;
+         }
+         removePresentWindowLocked(window);
+-        access->detachLocked(true);
++        if (!access->detachLocked(true)) return false;
+         access->requested = false;
+         GFXSTREAM_WARNING("WSA producer present failed for %u, using mapped fallback.", colorBuffer);
+         return postFrame(nullptr);
+@@ -3631,11 +3651,28 @@
+     const VkMemoryDedicatedAllocateInfo dedicated = {
+         .sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO, .image = image,
+     };
++    static const bool poolMapped = gfxstream::base::getEnvironmentVariable(
++        "GFXSTREAM_GUNYAH_OPTIMAL_WINDOW") == "1";
++    bool reusable = false;
++    StagedImagePool::Block block{};
++    if (poolMapped && vk->vkGetImageMemoryRequirements2) {
++        VkMemoryDedicatedRequirements dedicatedReq = {
++            .sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_REQUIREMENTS};
++        VkMemoryRequirements2 req2 = {
++            .sType = VK_STRUCTURE_TYPE_MEMORY_REQUIREMENTS_2, .pNext = &dedicatedReq};
++        const VkImageMemoryRequirementsInfo2 query = {
++            .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_REQUIREMENTS_INFO_2, .image = image};
++        vk->vkGetImageMemoryRequirements2(mDevice, &query, &req2);
++        // Four 4096x2160 buffers plus odd-size and 1080p frames.
++        mMappedPool.budget = 192ull << 20;
++        reusable = !dedicatedReq.requiresDedicatedAllocation && req.size <= mMappedPool.budget;
++        if (reusable) block = mMappedPool.take(req.size, index, false);
++    }
+     const VkMemoryAllocateInfo alloc = {
+-        .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .pNext = &dedicated,
++        .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .pNext = reusable ? nullptr : &dedicated,
+         .allocationSize = req.size, .memoryTypeIndex = index,
+     };
+-    VkDeviceMemory memory = VK_NULL_HANDLE;
++    VkDeviceMemory memory = block.memory;
+     void* mapped = nullptr;
+     VkImageView view = VK_NULL_HANDLE;
+     auto abandon = [&] {
+@@ -3645,8 +3682,18 @@
+         if (memory) vk->vkFreeMemory(mDevice, memory, nullptr);
+         return false;
+     };
+-    if (vk->vkAllocateMemory(mDevice, &alloc, nullptr, &memory) != VK_SUCCESS ||
+-        vk->vkBindImageMemory(mDevice, image, memory, 0) != VK_SUCCESS ||
++    if (!memory) {
++        VkResult result = vk->vkAllocateMemory(mDevice, &alloc, nullptr, &memory);
++        if (result != VK_SUCCESS && mMappedPool.count) {
++            mMappedPool.clear(mDevice, vk->vkFreeMemory);
++            result = vk->vkAllocateMemory(mDevice, &alloc, nullptr, &memory);
++        }
++        if (result != VK_SUCCESS) {
++            memory = VK_NULL_HANDLE;
++            return abandon();
++        }
++    }
++    if (vk->vkBindImageMemory(mDevice, image, memory, 0) != VK_SUCCESS ||
+         vk->vkMapMemory(mDevice, memory, 0, VK_WHOLE_SIZE, 0, &mapped) != VK_SUCCESS) return abandon();
+     const VkImageSubresource subresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0};
+     VkSubresourceLayout layout{};
+@@ -3698,7 +3745,8 @@
+     info->memory.typeIndex = index;
+     info->memory.memory = memory;
+     info->memory.mappedPtr = mapped;
+-    info->memory.dedicatedAllocation = true;
++    info->memory.dedicatedAllocation = !reusable;
++    info->reusableMappedBytes = reusable ? (block.memory ? block.capacity : req.size) : 0;
+     info->image = image;
+     info->imageView = view;
+     info->imageMemReqs = req;
+@@ -3757,7 +3805,8 @@
+     } else if (info.linearLock->replacing) {
+         return false;
+     }
+-    const auto& producer = info.linearLock->producer;
++    auto& producer = info.linearLock->producer;
++    if (!producer.ensurePixels(row, info.height)) return false;
+     auto* mapped = producer.image ? producer.pixels : info.linearLock->canonical;
+     const size_t mappedPitch = producer.image ? producer.pitch : info.linearRowPitch;
+     if (data == mapped) return pitch == mappedPitch;
+@@ -4247,6 +4296,22 @@
+             vk->vkDestroyImageView(mDevice, info.imageView, nullptr);
+             vk->vkDestroyImage(mDevice, info.image, nullptr);
+         }
++#ifdef _WIN32
++        if (info.reusableMappedBytes && info.linearLock && info.memory.memory &&
++            !info.memory.handleInfo && !info.memory.gpa && !info.memory.dedicatedAllocation) {
++            if (info.memory.mappedPtr) vk->vkUnmapMemory(mDevice, info.memory.memory);
++            info.memory.mappedPtr = nullptr;
++            mMappedPool.put(mDevice, vk->vkFreeMemory,
++                {info.memory.memory, info.reusableMappedBytes, info.memory.typeIndex, false});
++            info.memory.memory = VK_NULL_HANDLE;
++            static const bool trace = gfxstream::base::getEnvironmentVariable(
++                "GFXSTREAM_GUNYAH_TRACE_MEMORY") == "1";
++            if (trace && ((mMappedPool.hits + mMappedPool.misses) & 3u) == 0)
++                GFXSTREAM_INFO("WSA mapped pool count=%u bytes=%llu hits=%llu misses=%llu",
++                    mMappedPool.count, (unsigned long long)mMappedPool.idleBytes,
++                    (unsigned long long)mMappedPool.hits, (unsigned long long)mMappedPool.misses);
++        }
++#endif
+         freeExternalMemoryLocked(vk, &info.memory);
+     }
+ 
+@@ -4410,7 +4475,7 @@
+     if (colorBufferInfo->linearLock) {
+         std::lock_guard<std::mutex> lease(colorBufferInfo->linearLock->mutex);
+         if (colorBufferInfo->linearLock->replacing) return false;
+-        colorBufferInfo->linearLock->detachLocked(true);
++        if (!colorBufferInfo->linearLock->detachLocked(true)) return false;
+     }
+     const auto cached = mColorBufferReadbackCache.find(colorBufferHandle);
+     if (cached != mColorBufferReadbackCache.end() && cached->second.size() == bufferCopySize &&
+@@ -4774,7 +4839,7 @@
+         std::lock_guard<std::mutex> lease(sourceCbInfo->linearLock->mutex);
+         if (sourceCbInfo->linearLock->replacing) return false;
+         sourceCbInfo->linearLock->finishLocked();
+-        sourceCbInfo->linearLock->detachLocked(true);
++        if (!sourceCbInfo->linearLock->detachLocked(true)) return false;
+     }
+ #endif
+     if (!sourceCbInfo->image || !sourceCbInfo->imageView) {
+@@ -6765,7 +6830,7 @@
+     if (colorBufferInfo->linearLock) {
+         std::lock_guard<std::mutex> lease(colorBufferInfo->linearLock->mutex);
+         if (colorBufferInfo->linearLock->replacing) return nullptr;
+-        colorBufferInfo->linearLock->detachLocked(true);
++        if (!colorBufferInfo->linearLock->detachLocked(true)) return nullptr;
+         // Native composition borrows this host-owned image, not the decoder
+         // shadow. Return it to GENERAL on this queue for its next access.
+         compositorInfo->postBorrowQueueFamilyIndex = mQueueFamilyIndex;
+@@ -6828,7 +6893,7 @@
+         if (!directWindow) {
+             std::lock_guard<std::mutex> lease(colorBufferInfo->linearLock->mutex);
+             if (colorBufferInfo->linearLock->replacing) return nullptr;
+-            colorBufferInfo->linearLock->detachLocked(true);
++            if (!colorBufferInfo->linearLock->detachLocked(true)) return nullptr;
+         }
+         compositorInfo->linearLock = colorBufferInfo->linearLock;
+         compositorInfo->postBorrowQueueFamilyIndex = mQueueFamilyIndex;
+--- a/host/vulkan/vk_decoder_internal_structs.h
++++ b/host/vulkan/vk_decoder_internal_structs.h
+@@ -316,6 +316,8 @@
+     StagedRequirements stagedRequirements[8] = {};
+     uint32_t nextStagedRequirement = 0;
+     StagedImagePool stagedPool;
++    PFN_vkCopyImageToMemoryEXT ahbReadback = nullptr;
++    PFN_vkGetPhysicalDeviceImageFormatProperties ahbQuery = nullptr;
+ #endif
+     std::unordered_map<uint32_t, std::vector<VkQueue>> queues;
+     std::vector<std::string> enabledExtensionNames;
+@@ -518,6 +520,7 @@
+         // `optimalImage` used for rendering-to and sampling-from.
+         VkDeviceMemory optimalImageMemory = VK_NULL_HANDLE;
+ #ifdef _WIN32
++        PFN_vkCopyImageToMemoryEXT ahbReadback = nullptr;
+         VkDeviceSize stagingOffset = 0;
+         VkDeviceSize stagingRowPitch = 0;
+         VkDeviceSize reusableOptimalBytes = 0;
+@@ -921,6 +924,7 @@
+ #ifdef _WIN32
+     std::unordered_set<VkImage> stagedColorBufferUploads;
+     std::unordered_set<VkImage> stagedColorBufferDownloads;
++    std::unordered_set<VkImage> deferredDownloads;
+ #endif
+ 
+     std::unordered_set<VkEvent> eventsSet;
+@@ -943,6 +947,7 @@
+ #ifdef _WIN32
+         stagedColorBufferUploads.clear();
+         stagedColorBufferDownloads.clear();
++        deferredDownloads.clear();
+ #endif
+     }
+ };
+--- a/host/vulkan/vk_decoder_global_state.cpp
++++ b/host/vulkan/vk_decoder_global_state.cpp
+@@ -3227,6 +3227,54 @@
+         // Filter device groups as they are effectively disabled.
+         vk_struct_chain_filter<VkDeviceGroupDeviceCreateInfo>(&createInfoFiltered);
+ 
++#ifdef _WIN32
++        // Only the host can request this capability. Guest feature filtering,
++        // handle translation and memory validation remain unchanged.
++        VkPhysicalDeviceHostImageCopyFeaturesEXT hostCopy = {
++            .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_HOST_IMAGE_COPY_FEATURES_EXT};
++        static const bool tryOptimal = gfxstream::base::getEnvironmentVariable(
++            "GFXSTREAM_GUNYAH_OPTIMAL_WINDOW") == "1";
++        bool useHostCopy = false;
++        if (tryOptimal && stagesColorBuffers() && VkEmulation::producerWindowsEnabled() &&
++            vk->vkGetPhysicalDeviceProperties2 && vk->vkGetPhysicalDeviceFeatures2 &&
++            vk->vkGetPhysicalDeviceImageFormatProperties && vk->vkGetDeviceProcAddr &&
++            !vk_find_struct<VkPhysicalDeviceHostImageCopyFeatures>(&createInfoFiltered) &&
++            !vk_find_struct<VkPhysicalDeviceVulkan14Features>(&createInfoFiltered)) {
++            bool api13 = false;
++            {
++                std::lock_guard<std::mutex> lock(mMutex);
++                auto* pd = gfxstream::base::find(mPhysdevInfo, physicalDevice);
++                auto* inst = pd ? gfxstream::base::find(mInstanceInfo, pd->instance) : nullptr;
++                api13 = inst && inst->apiVersion >= VK_API_VERSION_1_3;
++            }
++            std::vector<VkExtensionProperties> exts;
++            if (api13 && enumerateDeviceExtensionProperties(vk, physicalDevice, nullptr, exts) ==
++                             VK_SUCCESS && hasDeviceExtension(exts, VK_EXT_HOST_IMAGE_COPY_EXTENSION_NAME)) {
++                VkPhysicalDeviceFeatures2 features = {
++                    .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, .pNext = &hostCopy};
++                vk->vkGetPhysicalDeviceFeatures2(physicalDevice, &features);
++                VkPhysicalDeviceHostImageCopyPropertiesEXT caps = {
++                    .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_HOST_IMAGE_COPY_PROPERTIES_EXT};
++                VkPhysicalDeviceProperties2 props = {
++                    .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = &caps};
++                vk->vkGetPhysicalDeviceProperties2(physicalDevice, &props);
++                if (hostCopy.hostImageCopy && props.properties.apiVersion >= VK_API_VERSION_1_3 &&
++                    props.properties.vendorID == 0x5143 && caps.copySrcLayoutCount) {
++                    std::vector<VkImageLayout> layouts(caps.copySrcLayoutCount);
++                    caps.pCopySrcLayouts = layouts.data();
++                    vk->vkGetPhysicalDeviceProperties2(physicalDevice, &props);
++                    useHostCopy = std::find(layouts.begin(), layouts.end(),
++                                             VK_IMAGE_LAYOUT_GENERAL) != layouts.end();
++                }
++            }
++            if (useHostCopy) {
++                hostCopy.pNext = const_cast<void*>(createInfoFiltered.pNext);
++                createInfoFiltered.pNext = &hostCopy;
++                updatedDeviceExtensions.push_back(VK_EXT_HOST_IMAGE_COPY_EXTENSION_NAME);
++            }
++        }
++#endif
++
+         createInfoFiltered.enabledExtensionCount = (uint32_t)updatedDeviceExtensions.size();
+         createInfoFiltered.ppEnabledExtensionNames = updatedDeviceExtensions.data();
+ 
+@@ -3238,6 +3286,15 @@
+         VkResult result = VK_SUCCESS;
+         if (!swiftshader) {
+             result = vk->vkCreateDevice(physicalDevice, &createInfoFiltered, nullptr, pDevice);
++#ifdef _WIN32
++            if (useHostCopy && (result == VK_ERROR_FEATURE_NOT_PRESENT ||
++                                result == VK_ERROR_EXTENSION_NOT_PRESENT)) {
++                useHostCopy = false;
++                createInfoFiltered.pNext = hostCopy.pNext;
++                --createInfoFiltered.enabledExtensionCount;
++                result = vk->vkCreateDevice(physicalDevice, &createInfoFiltered, nullptr, pDevice);
++            }
++#endif
+         }
+         std::lock_guard<std::mutex> lock(mMutex);
+         if (swiftshader) {
+@@ -3324,6 +3381,16 @@
+ 
+         VulkanDispatch* dispatch = dispatch_VkDevice(boxedDevice);
+         init_vulkan_dispatch_from_device(vk, *pDevice, dispatch);
++#ifdef _WIN32
++        if (useHostCopy) {
++            deviceInfo.ahbReadback = reinterpret_cast<PFN_vkCopyImageToMemoryEXT>(
++                vk->vkGetDeviceProcAddr(*pDevice, "vkCopyImageToMemoryEXT"));
++            deviceInfo.ahbQuery = vk->vkGetPhysicalDeviceImageFormatProperties;
++        }
++        if (tryOptimal)
++            GFXSTREAM_INFO("WSA optimal window device=%p hostReadback=%d", *pDevice,
++                           deviceInfo.ahbReadback != nullptr);
++#endif
+         deviceInfo.decompPipelines =
+             std::make_unique<GpuDecompressionPipelineManager>(dispatch, *pDevice);
+ 
+@@ -4355,6 +4422,7 @@
+         // An emulated AHB is copied into private images. In particular, do not
+         // pass ExternalMemory::NotSupported's sentinel mask to the host ICD.
+         VkImageCreateInfo privateCreateInfo;
++        bool addedHostTransfer = false;
+         if (!nativeBufferANDROID && stagesColorBuffers() &&
+             vk_find_struct<VkExternalMemoryImageCreateInfo>(pCreateInfo)) {
+             deepcopy_VkImageCreateInfo(pool, VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, pCreateInfo,
+@@ -4362,6 +4430,27 @@
+             auto* ext = vk_find_struct<VkExternalMemoryImageCreateInfo>(&privateCreateInfo);
+             if (ext) vk_struct_chain_remove(ext, &privateCreateInfo);
+             privateCreateInfo.usage |= VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
++            if (deviceInfo->ahbReadback && deviceInfo->ahbQuery &&
++                privateCreateInfo.imageType == VK_IMAGE_TYPE_2D &&
++                privateCreateInfo.tiling == VK_IMAGE_TILING_OPTIMAL &&
++                privateCreateInfo.samples == VK_SAMPLE_COUNT_1_BIT &&
++                privateCreateInfo.mipLevels == 1 && privateCreateInfo.arrayLayers == 1 &&
++                privateCreateInfo.format == VK_FORMAT_R8G8B8A8_UNORM &&
++                (privateCreateInfo.usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) &&
++                !(privateCreateInfo.usage & VK_IMAGE_USAGE_HOST_TRANSFER_BIT_EXT) &&
++                !(privateCreateInfo.flags & (VK_IMAGE_CREATE_PROTECTED_BIT |
++                    VK_IMAGE_CREATE_SPARSE_BINDING_BIT | VK_IMAGE_CREATE_DISJOINT_BIT))) {
++                VkImageFormatProperties limits{};
++                const auto usage = privateCreateInfo.usage | VK_IMAGE_USAGE_HOST_TRANSFER_BIT_EXT;
++                if (deviceInfo->ahbQuery(deviceInfo->physicalDevice, privateCreateInfo.format,
++                        privateCreateInfo.imageType, privateCreateInfo.tiling, usage,
++                        privateCreateInfo.flags, &limits) == VK_SUCCESS &&
++                    privateCreateInfo.extent.width <= limits.maxExtent.width &&
++                    privateCreateInfo.extent.height <= limits.maxExtent.height) {
++                    privateCreateInfo.usage = usage;
++                    addedHostTransfer = true;
++                }
++            }
+             pCreateInfo = &privateCreateInfo;
+         }
+ #endif
+@@ -4395,6 +4484,13 @@
+             }
+         } else {
+             createRes = vk->vkCreateImage(device, pCreateInfo, nullptr, pImage);
++#ifdef _WIN32
++            if (addedHostTransfer && createRes == VK_ERROR_FORMAT_NOT_SUPPORTED) {
++                privateCreateInfo.usage &= ~VK_IMAGE_USAGE_HOST_TRANSFER_BIT_EXT;
++                addedHostTransfer = false;
++                createRes = vk->vkCreateImage(device, pCreateInfo, nullptr, pImage);
++            }
++#endif
+             if (createRes != VK_SUCCESS && usesPerFormatDmaBufFallback(pCreateInfo->format) &&
+                 (externalHandleTypes & VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT) != 0) {
+                 if (pCreateInfo->imageType == VK_IMAGE_TYPE_2D &&
+@@ -4540,8 +4636,11 @@
+         if (auto* shadowed = std::get_if<ImageInfo::ShadowedImageMemory>(&imageInfo.memoryState)) {
+             if (shadowed->linearImage != VK_NULL_HANDLE) {
+ #ifdef _WIN32
+-                if (shadowed->stagingRowPitch && m_vkEmulation)
++                if (shadowed->stagingRowPitch && m_vkEmulation) {
++                    if (shadowed->ahbReadback)
++                        m_vkEmulation->retireWindowProducer(device, shadowed->optimalImage, VK_NULL_HANDLE);
+                     m_vkEmulation->retireWindowProducer(device, shadowed->linearImage, VK_NULL_HANDLE);
++                }
+ #endif
+                 deviceDispatch->vkDestroyImage(device, shadowed->linearImage, nullptr);
+             }
+@@ -4991,6 +5090,11 @@
+             }
+             shadowed.stagingOffset = memoryOffset + layout.offset;
+             shadowed.stagingRowPitch = layout.rowPitch;
++            const auto& desc = (*imageInfo)->imageCreateInfoShallow;
++            if ((desc.usage & VK_IMAGE_USAGE_HOST_TRANSFER_BIT_EXT) &&
++                desc.tiling == VK_IMAGE_TILING_OPTIMAL && desc.format == VK_FORMAT_R8G8B8A8_UNORM &&
++                (layout.rowPitch % 4) == 0 && layout.rowPitch / 4 <= UINT32_MAX)
++                shadowed.ahbReadback = deviceInfo->ahbReadback;
+         }
+ #endif
+ 
+@@ -5027,6 +5131,15 @@
+         if (!shadowed.optimalImageMemory) {
+             allocOptimalRes = vk->vkAllocateMemory(device, &optimalAllocInfo, nullptr,
+                                                    &shadowed.optimalImageMemory);
++#ifdef _WIN32
++            if (reusable && deviceInfo->stagedPool.count &&
++                (allocOptimalRes == VK_ERROR_OUT_OF_DEVICE_MEMORY ||
++                 allocOptimalRes == VK_ERROR_OUT_OF_HOST_MEMORY)) {
++                deviceInfo->stagedPool.clear(device, vk->vkFreeMemory);
++                allocOptimalRes = vk->vkAllocateMemory(device, &optimalAllocInfo, nullptr,
++                                                        &shadowed.optimalImageMemory);
++            }
++#endif
+         }
+         if (allocOptimalRes != VK_SUCCESS) {
+             GFXSTREAM_ERROR(
+@@ -8948,6 +9061,7 @@
+             cmdBufferInfo->shadowLinearImageLayouts[img] = VK_IMAGE_LAYOUT_GENERAL;
+ #ifdef _WIN32
+             if (shadowed->stagingRowPitch) {
++                if (isRelease) cmdBufferInfo->deferredDownloads.erase(img);
+                 auto& pending = isRelease ? cmdBufferInfo->stagedColorBufferDownloads :
+                                             cmdBufferInfo->stagedColorBufferUploads;
+                 pending.insert(img);
+@@ -8960,7 +9074,7 @@
+ 
+ #ifdef _WIN32
+     bool syncStagedColorBuffer(VkDevice device, VkImage image, bool upload,
+-                               VkQueue releasedOn = VK_NULL_HANDLE) {
++                               VkQueue releasedOn = VK_NULL_HANDLE, bool deferred = false) {
+         HandleType handle;
+         VkExtent3D extent;
+         {
+@@ -8975,17 +9089,47 @@
+             auto* memory = shadow ? gfxstream::base::find(mMemoryInfo, shadow->linearImageMemory) : nullptr;
+             if (!memory || !memory->ptr || !shadow->stagingRowPitch) return false;
+             auto* pixels = static_cast<uint8_t*>(memory->ptr) + shadow->stagingOffset;
++            if (upload && shadow->ahbReadback) {
++                // Reacquiring an image can mutate it even in a submit with no
++                // release. End the lease before recording any new GPU writes.
++                m_vkEmulation->retireWindowProducer(device, image, VK_NULL_HANDLE, false, handle);
++            }
++            if (deferred && (!shadow->ahbReadback || upload || !releasedOn ||
++                             info->layout != VK_IMAGE_LAYOUT_GENERAL)) {
++                GFXSTREAM_ERROR("WSA optimal release lost its GENERAL layout, image=%p", image);
++                return false;
++            }
+             if (!upload && releasedOn && VkEmulation::producerWindowsEnabled()) {
+                 auto* q = gfxstream::base::find(mQueueInfo, releasedOn);
+                 auto* d = gfxstream::base::find(mDeviceInfo, device);
+                 auto* physical = d ? gfxstream::base::find(mPhysdevInfo, d->physicalDevice) : nullptr;
++                WindowProducer p{};
++                p.device = device;
++                p.queue = releasedOn;
++                p.image = deferred ? shadow->optimalImage : shadow->linearImage;
++                p.memory = shadow->linearImageMemory;
++                p.format = info->imageCreateInfoShallow.format;
++                p.pixels = pixels;
++                p.pitch = static_cast<size_t>(shadow->stagingRowPitch);
++                if (deferred) {
++                    p.tiling = VK_IMAGE_TILING_OPTIMAL;
++                    p.lazyRead = shadow->ahbReadback;
++                }
+                 if (q && q->device == device && !q->usingSharedPhysicalQueue && physical &&
+-                    shadow->linearImageLayout == VK_IMAGE_LAYOUT_GENERAL &&
+-                    m_vkEmulation->publishWindowProducer(handle, extent.width, extent.height, {
+-                        physical->instance, d->physicalDevice, device, releasedOn,
+-                        q->queueFamilyIndex, q->queueMutex, shadow->linearImage,
+-                        shadow->linearImageMemory, info->imageCreateInfoShallow.format, pixels,
+-                        static_cast<size_t>(shadow->stagingRowPitch)})) return true;
++                    shadow->linearImageLayout == VK_IMAGE_LAYOUT_GENERAL) {
++                    p.instance = physical->instance;
++                    p.physical = d->physicalDevice;
++                    p.family = q->queueFamilyIndex;
++                    p.queueMutex = q->queueMutex;
++                    if (m_vkEmulation->publishWindowProducer(handle, extent.width, extent.height, p)) {
++                        if (deferred) d->stagedPool.noteWindow(extent.width, extent.height);
++                        return true;
++                    }
++                }
++                // A resize or window close may invalidate the request while the
++                // queue is executing. Materialize this release before fallback.
++                if (deferred && !p.ensurePixels(static_cast<size_t>(extent.width) * 4, extent.height))
++                    return false;
+             }
+             const bool mapped = m_vkEmulation->syncLinearColorBuffer(
+                 handle, extent.width, extent.height, pixels, shadow->stagingRowPitch, !upload);
+@@ -9113,6 +9257,42 @@
+                 currentLayout == VK_IMAGE_LAYOUT_PREINITIALIZED) {
+                 currentLayout = VK_IMAGE_LAYOUT_GENERAL;
+             }
++#ifdef _WIN32
++            // Only explicit external releases transfer ownership out of the guest.
++            // Render-pass and shader layout changes alone are not release points.
++            if (isRelease && cmdBufferInfo && shadowed->ahbReadback &&
++                getIMBDstQueueFamilyIndex(pGuestImageMemoryBarriers[i]) == VK_QUEUE_FAMILY_EXTERNAL &&
++                adjustedNewLayout == VK_IMAGE_LAYOUT_GENERAL && imageInfo->boundColorBuffer &&
++                m_vkEmulation->windowProducerRequested(*imageInfo->boundColorBuffer)) {
++                // The optimal image stays in GENERAL. Prepare the mapped shadow
++                // for a possible host write without copying any pixels yet.
++                const VkImageMemoryBarrier ready[] = {
++                    {.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
++                     .srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT,
++                     .dstAccessMask = VK_ACCESS_HOST_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT,
++                     .oldLayout = VK_IMAGE_LAYOUT_GENERAL, .newLayout = VK_IMAGE_LAYOUT_GENERAL,
++                     .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
++                     .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
++                     .image = shadowed->optimalImage,
++                     .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}},
++                    {.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
++                     .srcAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT,
++                     .dstAccessMask = VK_ACCESS_HOST_WRITE_BIT,
++                     .oldLayout = VK_IMAGE_LAYOUT_UNDEFINED, .newLayout = VK_IMAGE_LAYOUT_GENERAL,
++                     .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
++                     .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
++                     .image = shadowed->linearImage,
++                     .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}},
++                };
++                vk->vkCmdPipelineBarrier(commandBuffer, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
++                    VK_PIPELINE_STAGE_HOST_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr,
++                    0, nullptr, 2, ready);
++                cmdBufferInfo->shadowLinearImageLayouts[img] = VK_IMAGE_LAYOUT_GENERAL;
++                cmdBufferInfo->stagedColorBufferDownloads.insert(img);
++                cmdBufferInfo->deferredDownloads.insert(img);
++                continue;
++            }
++#endif
+             recordShadowImageCopyLocked(vk, commandBuffer, cmdBufferInfo, img, imageInfo, shadowed,
+                                         isRelease, currentLayout);
+         }
+@@ -9942,7 +10122,19 @@
+                     }
+                 }
+ #endif
+-                return vk->vkAllocateMemory(device, &hostAllocInfo, nullptr, pMemory);
++                auto result = vk->vkAllocateMemory(device, &hostAllocInfo, nullptr, pMemory);
++#ifdef _WIN32
++                if (reusableStagingBytes && (result == VK_ERROR_OUT_OF_DEVICE_MEMORY ||
++                                             result == VK_ERROR_OUT_OF_HOST_MEMORY)) {
++                    std::lock_guard<std::mutex> lock(mMutex);
++                    auto* owner = gfxstream::base::find(mDeviceInfo, device);
++                    if (owner && owner->stagedPool.count) {
++                        owner->stagedPool.clear(device, vk->vkFreeMemory);
++                        result = vk->vkAllocateMemory(device, &hostAllocInfo, nullptr, pMemory);
++                    }
++                }
++#endif
++                return result;
+             });
+         if (result != VK_SUCCESS) {
+             return result;
+@@ -11164,6 +11356,7 @@
+ #ifdef _WIN32
+         std::unordered_set<VkImage> stagedColorBufferUploads;
+         std::unordered_set<VkImage> stagedColorBufferDownloads;
++        std::unordered_set<VkImage> deferredDownloads;
+ #endif
+         VkDevice device = VK_NULL_HANDLE;
+         std::shared_ptr<std::mutex> queueMutex;
+@@ -11236,8 +11429,13 @@
+                     if (!cmd) continue;
+                     stagedColorBufferUploads.insert(cmd->stagedColorBufferUploads.begin(),
+                                                      cmd->stagedColorBufferUploads.end());
+-                    stagedColorBufferDownloads.insert(cmd->stagedColorBufferDownloads.begin(),
+-                                                       cmd->stagedColorBufferDownloads.end());
++                    // Preserve submit order. A subsequent normal release supersedes
++                    // an earlier deferred release of the same image.
++                    for (const auto image : cmd->stagedColorBufferDownloads) {
++                        stagedColorBufferDownloads.insert(image);
++                        if (cmd->deferredDownloads.count(image)) deferredDownloads.insert(image);
++                        else deferredDownloads.erase(image);
++                    }
+                 }
+             }
+ #endif
+@@ -11496,7 +11694,8 @@
+                 } else {
+ #ifdef _WIN32
+                     for (const VkImage image : stagedColorBufferDownloads) {
+-                        if (!syncStagedColorBuffer(device, image, false, queue)) {
++                        if (!syncStagedColorBuffer(device, image, false, queue,
++                                                   deferredDownloads.count(image) != 0)) {
+                             GFXSTREAM_ERROR("Failed to publish staged AHardwareBuffer for image %p.", image);
+                         }
+                     }

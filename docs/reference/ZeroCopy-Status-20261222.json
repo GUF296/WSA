@@ -1,0 +1,498 @@
+{
+  "SourceBranch": "piano/gunyah-uefi-test",
+  "Probe": "Qualcomm Adreno 830 on the Windows Vulkan ICD",
+  "PublicExternalMemoryZeroCopy": false,
+  "UnavailableHandles": [
+    "VK_KHR_external_memory_win32",
+    "VK_EXT_external_memory_host",
+    "VK_KHR_external_memory_fd",
+    "VK_EXT_external_memory_dma_buf",
+    "VK_ANDROID_external_memory_android_hardware_buffer",
+    "VK_EXT_queue_family_foreign"
+  ],
+  "HostImageCopy": {
+    "Feature": true,
+    "OptimalTilingReadback": true,
+    "LinearTilingReadback": true,
+    "Layout": "VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL",
+    "RequiresTransitionToGeneral": false,
+    "FullFrameCases": 20,
+    "DisplayEnabled": false,
+    "IsolatedOptimalFallback": "GENERAL, flags=0, read only on demand after device completion"
+  },
+  "DisplayPath": {
+    "CanonicalImage": "host-visible linear RGBA ColorBuffer",
+    "NativeWindowPath": "mapped image or producer image",
+    "CpuReadbackForNativeWindow": "Skipped on a producer hit. Pixel access and unsupported presentation can still require a copy.",
+    "GuestShadowToCanonicalCopy": "Skipped only on successful producer publication. The isolated optimal profile can skip the release copy to the linear shadow, with readback on demand."
+  },
+  "Safety": {
+    "OptimalHostCopyEnabled": false,
+    "UnverifiedExternalHandleImport": false,
+    "OriginalAndroidDiskModified": false,
+    "RebootRequiredForProbe": false,
+    "Scope": "Default installed renderer. Isolated test enables host readback only for eligible optimal AHBs."
+  },
+  "IsolatedOptimalTest": {
+    "AndroidGuestTested": true,
+    "GuestBootBlockedBy": "Only the 6144 MiB profile failed SCM assignment. The separate 2048 MiB diagnostic booted, ran Markor and Calculator, and powered down.",
+    "DefaultLinkAssociationsChanged": false,
+    "TestLaunchUsesPowerShell": true,
+    "TestProfile": {
+      "Renderer": "Vulkan",
+      "CpuCount": 2,
+      "ProducerWindow": true,
+      "ReuseProducerWindow": true,
+      "OptimalWindow": true,
+      "SettingsMemoryMiB": null,
+      "RequestedMemoryMiB": 6144,
+      "DmaPoolMiB": 384,
+      "GpuBarMiB": 64,
+      "AttemptsMiB": [
+        6144
+      ],
+      "InitialMemoryMiB": 6144
+    },
+    "RendererSha256": "f204a7fc57b32a478248570fe1f0632f70b70c5d903d9d75ac43660ade7b91c2",
+    "DriverSha256": "e2f7b0370b8a5c89c18232c7b59ceaae7d6bdb10ff86f5156cf5af2fc2c85118",
+    "LauncherSha256": "18e5a49a737fc5d304200a00d158f21b2d6db50dff6d31f0409cc669b895f7bb",
+    "HostOnly": {
+      "Desktop": [
+        {
+          "Size": "1920x1080",
+          "Optimal": true,
+          "Deferred": true,
+          "Copy": false,
+          "PostsPerSecond": 120.03,
+          "ChangesPerSecond": 119.55,
+          "Seconds": 4.985,
+          "Changes": 596.0,
+          "Samples": 597,
+          "Accumulated": 601.0
+        },
+        {
+          "Size": "4096x2160:2048x1080",
+          "Optimal": true,
+          "Deferred": true,
+          "Copy": false,
+          "PostsPerSecond": 120.03,
+          "ChangesPerSecond": 119.57,
+          "Seconds": 4.993,
+          "Changes": 597.0,
+          "Samples": 600,
+          "Accumulated": 604.0
+        },
+        {
+          "Size": "875x617",
+          "Optimal": true,
+          "Deferred": true,
+          "Copy": false,
+          "PostsPerSecond": 120.04,
+          "ChangesPerSecond": 119.91,
+          "Seconds": 4.987,
+          "Changes": 598.0,
+          "Samples": 600,
+          "Accumulated": 602.0
+        }
+      ],
+      "BeforePooling": {
+        "Sizes": 13,
+        "Direct": 1455,
+        "FirstFrameFallbacks": 1,
+        "PixelAndRetirementChecks": 52,
+        "PrivateGrowthMiB": 2436.66,
+        "AfterFirstCycleMiB": 648.86,
+        "AfterShutdownMiB": 473.4,
+        "Timeouts": 0
+      },
+      "AfterPooling": {
+        "Sizes": 13,
+        "Direct": 1455,
+        "FirstFrameFallbacks": 1,
+        "PixelAndRetirementChecks": 52,
+        "PrivateGrowthMiB": 832.55,
+        "AfterFirstCycleMiB": 648.97,
+        "AfterShutdownMiB": 501.44,
+        "Timeouts": 0,
+        "HostReadbacks": 53,
+        "ProducerPoolHits": 80,
+        "ProducerPoolMisses": 24,
+        "MappedPoolHits": 40,
+        "MappedPoolMisses": 12
+      },
+      "AttachmentMedianOfThreeRounds": {
+        "1295x989": {
+          "staged": {
+            "GpuMs": 0.6137,
+            "SubmitToFenceMs": 1.9978
+          },
+          "linear": {
+            "GpuMs": 0.5414,
+            "SubmitToFenceMs": 1.9983
+          },
+          "optimal": {
+            "GpuMs": 0.422,
+            "SubmitToFenceMs": 1.9988
+          }
+        },
+        "1920x1080": {
+          "staged": {
+            "GpuMs": 0.7968,
+            "SubmitToFenceMs": 1.9972
+          },
+          "linear": {
+            "GpuMs": 0.7446,
+            "SubmitToFenceMs": 1.9992
+          },
+          "optimal": {
+            "GpuMs": 0.5696,
+            "SubmitToFenceMs": 1.999
+          }
+        },
+        "4096x2160": {
+          "staged": {
+            "GpuMs": 1.4981,
+            "SubmitToFenceMs": 2.002
+          },
+          "linear": {
+            "GpuMs": 1.4354,
+            "SubmitToFenceMs": 2.0019
+          },
+          "optimal": {
+            "GpuMs": 1.4699,
+            "SubmitToFenceMs": 2.6753
+          }
+        },
+        "875x617": {
+          "staged": {
+            "GpuMs": 0.1678,
+            "SubmitToFenceMs": 1.9986
+          },
+          "linear": {
+            "GpuMs": 0.1472,
+            "SubmitToFenceMs": 1.9991
+          },
+          "optimal": {
+            "GpuMs": 0.1263,
+            "SubmitToFenceMs": 1.9989
+          }
+        }
+      },
+      "Limitations": [
+        "4K with eight cold buffers exceeded the 384 MiB growth check. Four buffers tested successfully.",
+        "One earlier run timed out switching devices. The final four-buffer run passed.",
+        "The allocation pools retain memory. Recreating a swapchain still increases measured private bytes.",
+        "Synthetic desktop and GPU tests do not measure Markor or SurfaceFlinger."
+      ]
+    },
+    "LastLiveAttempt": {
+      "Run": "20261222-122244-758",
+      "Driver": "e2f7b0370b8a5c89c18232c7b59ceaae7d6bdb10ff86f5156cf5af2fc2c85118",
+      "Finished": "2026-12-22T12:40:13.7379673+08:00",
+      "Stage": "Done",
+      "Status": "0x00000000",
+      "MemoryMiB": 2048,
+      "Extents": 2480,
+      "MiBByAlignment": {
+        "2048 KiB": 10,
+        "512 KiB": 576
+      },
+      "PhysicalRuns": 2480,
+      "CacheCleanBytes": 2147483648,
+      "ContiguousCalls": 1329,
+      "AllocationBatches": 5,
+      "ContiguousPreferredMiB": 2,
+      "ContiguousBytes": 10485760,
+      "AllocationCalls": 1334,
+      "PageAlignedRuns": 1324,
+      "PageAlignedBytes": 1533018112,
+      "PageRunSearchMs": 8004.2704,
+      "RunsBelow64KAlignment": 1076,
+      "Touched2MiBRegions": 2802,
+      "ExtentsBelow2MiB": 2405,
+      "VcpuCalls": 4766080,
+      "CleanupStatus": "0x00000000",
+      "Quarantined": false
+    },
+    "StagedTests": {
+      "RamPlanCases": 61440,
+      "UnpackagedLoadingWindow": "Opened and closed with test callback, no UAC",
+      "LaunchProfile": "One match and seven mismatches passed",
+      "ReportReplay": "SCM assign failure and prior guest success",
+      "TraceReplay": "Tier5, mixed Tier6, 16 GiB and five malformed traces passed on Windows PowerShell 5.1 and PowerShell 7",
+      "WarmLaunchQuery": {
+        "Source": "Transport fixture. A separate real guest measurement is recorded under SeparateDiagnostic.Launch.",
+        "Before": 2,
+        "After": 1,
+        "BootPendingBefore": 3,
+        "BootPendingAfter": 3,
+        "Cases": [
+          "Markor",
+          "App details",
+          "Privacy settings",
+          "Missing package"
+        ]
+      }
+    },
+    "GuestJarSha256": "c868bc54a5eb7a6fc7cc4fcf18382990a9b0e3c9f2cfce72842ad0d46b5d7c1b",
+    "GuestReaderSha256": "a8b93475654961ee3f059b36c6d16dadc4cb5b08b7cbc54770004d243a46b6a7",
+    "ViewerSha256": "2ec41f2c1646d2ce1b0fc9565ba64aec40768cbfa08fc6b947b335266f6bef3c",
+    "Tier5Attempt": {
+      "Run": "20261222-120537-287",
+      "Driver": "714400365ec0625d8e79e1d68f15c4a4dad082fd97f17ab452c47f5427986178",
+      "Finished": "2026-12-22T12:05:55.4834817+08:00",
+      "Stage": "SCM assign",
+      "Status": "0xC0000186",
+      "MemoryMiB": 6144,
+      "Extents": 18427,
+      "CacheCleanBytes": 6442450944,
+      "FailedExtent": 11730,
+      "FailedExtentPages": 128,
+      "AssignedMiBBeforeFailure": 4793.125,
+      "VcpuCalls": 0,
+      "ScmRaw": "0xFFFFFFFFFFFFFFFE",
+      "CleanupStatus": "0x00000000",
+      "Quarantined": false
+    },
+    "Requested6GiB": {
+      "Run": "20261222-122221-285",
+      "Driver": "e2f7b0370b8a5c89c18232c7b59ceaae7d6bdb10ff86f5156cf5af2fc2c85118",
+      "Finished": "2026-12-22T12:22:41.9593181+08:00",
+      "Stage": "SCM assign",
+      "Status": "0xC0000186",
+      "MemoryMiB": 6144,
+      "Extents": 16925,
+      "MiBByAlignment": {
+        "2048 KiB": 4,
+        "512 KiB": 1556,
+        "256 KiB": 2275.5,
+        "128 KiB": 772.25
+      },
+      "PhysicalRuns": 16925,
+      "CacheCleanBytes": 6442450944,
+      "ContiguousCalls": 1394,
+      "AllocationBatches": 40,
+      "ContiguousPreferredMiB": 2,
+      "ContiguousBytes": 4194304,
+      "AllocationCalls": 1434,
+      "PageAlignedRuns": 1392,
+      "PageAlignedBytes": 1610874880,
+      "PageRunSearchMs": 8002.5065,
+      "RunsBelow64KAlignment": 1123,
+      "Touched2MiBRegions": 8929,
+      "ExtentsBelow2MiB": 16854,
+      "ScmRaw": "0xFFFFFFFFFFFFFFFE",
+      "FailedExtent": 10592,
+      "AssignedMiBBeforeFailure": 4746.625,
+      "FailedPhysical": 54771580928,
+      "FailedExtentPages": 32,
+      "VcpuCalls": 0,
+      "CleanupStatus": "0x00000000",
+      "Quarantined": false
+    },
+    "SeparateDiagnostic": {
+      "Memory": {
+        "Run": "20261222-122244-758",
+        "Driver": "e2f7b0370b8a5c89c18232c7b59ceaae7d6bdb10ff86f5156cf5af2fc2c85118",
+        "Finished": "2026-12-22T12:40:13.7379673+08:00",
+        "Stage": "Done",
+        "Status": "0x00000000",
+        "MemoryMiB": 2048,
+        "Extents": 2480,
+        "MiBByAlignment": {
+          "2048 KiB": 10,
+          "512 KiB": 576
+        },
+        "PhysicalRuns": 2480,
+        "CacheCleanBytes": 2147483648,
+        "ContiguousCalls": 1329,
+        "AllocationBatches": 5,
+        "ContiguousPreferredMiB": 2,
+        "ContiguousBytes": 10485760,
+        "AllocationCalls": 1334,
+        "PageAlignedRuns": 1324,
+        "PageAlignedBytes": 1533018112,
+        "PageRunSearchMs": 8004.2704,
+        "RunsBelow64KAlignment": 1076,
+        "Touched2MiBRegions": 2802,
+        "ExtentsBelow2MiB": 2405,
+        "VcpuCalls": 4766080,
+        "CleanupStatus": "0x00000000",
+        "Quarantined": false
+      },
+      "VirtualCpus": 2,
+      "DmaPoolMiB": 384,
+      "GpuBarMiB": 64,
+      "GuestDisk": "Android-test.raw",
+      "AdbBootComplete": true,
+      "SurfaceFlinger": "running",
+      "Hwui": "skiavk",
+      "Renderer": "VirtIO GPU gfxstream, Qualcomm Adreno 830",
+      "MarkorScroll": [
+        {
+          "Size": "875x617",
+          "ModeHz": 120,
+          "Run": "Markor-20261222-123629-035",
+          "ScrollPattern": "Window drag, 1319 motion messages in 11s",
+          "AndroidPublishedPerSecond": 107.71,
+          "WindowsPostedPerSecond": 107.72,
+          "DesktopChangesPerSecond": 85.24,
+          "SoftwareFallback": false,
+          "Superseded": 2,
+          "GuestReader": "AImageReader",
+          "NativeSubmitMeanMs": 0.232,
+          "AsyncReleaseFences": 1157,
+          "SyncFallbackFrames": 0,
+          "FailuresSinceLaunch": 0,
+          "AndroidStats": [
+            "Total frames rendered: 1201",
+            "Janky frames: 63 (5.25%)",
+            "95th percentile: 21ms",
+            "95th gpu percentile: 1ms"
+          ]
+        },
+        {
+          "Size": "1295x989",
+          "ModeHz": 120,
+          "Run": "Markor-20261222-123608-563",
+          "ScrollPattern": "Window drag, 1199 motion messages in 10s",
+          "AndroidPublishedPerSecond": 85.98,
+          "WindowsPostedPerSecond": 85.83,
+          "DesktopChangesPerSecond": 67.58,
+          "SoftwareFallback": false,
+          "Superseded": 1,
+          "GuestReader": "AImageReader",
+          "NativeSubmitMeanMs": 0.445,
+          "AsyncReleaseFences": 835,
+          "SyncFallbackFrames": 0,
+          "FailuresSinceLaunch": 0,
+          "AndroidStats": [
+            "Total frames rendered: 872",
+            "Janky frames: 172 (19.72%)",
+            "95th percentile: 29ms",
+            "95th gpu percentile: 1ms"
+          ]
+        },
+        {
+          "Size": "1920x1080",
+          "ModeHz": 120,
+          "Run": "Markor-20261222-123642-548",
+          "ScrollPattern": "Window drag, 1319 motion messages in 11s",
+          "AndroidPublishedPerSecond": 62.67,
+          "WindowsPostedPerSecond": 62.67,
+          "DesktopChangesPerSecond": 51.37,
+          "SoftwareFallback": false,
+          "Superseded": 1,
+          "GuestReader": "AImageReader",
+          "NativeSubmitMeanMs": 0.664,
+          "AsyncReleaseFences": 703,
+          "SyncFallbackFrames": 0,
+          "FailuresSinceLaunch": 0,
+          "AndroidStats": [
+            "Total frames rendered: 738",
+            "Janky frames: 284 (38.48%)",
+            "95th percentile: 38ms",
+            "95th gpu percentile: 1ms"
+          ]
+        }
+      ],
+      "Graphics": {
+        "TraceSamplesSourceOptimal": 80,
+        "TraceSamplesSourceLinear": 0,
+        "ObservedProducerErrorsOrTimeouts": 0,
+        "SwapchainCreates": 63,
+        "PeakHostPrivateMiBInTrace": 3950.03,
+        "Presentation": "Producer image to Vulkan swapchain via GPU copy/blit. Mapped AHB transfers still observed elsewhere. No end-to-end zero-copy."
+      },
+      "PressureDuringTestIncludingResize": {
+        "875x617": {
+          "IntervalIncludingResizeSeconds": 14.52,
+          "CpuSomeSeconds": 5.37,
+          "MemorySomeSeconds": 0.0,
+          "IoSomeSeconds": 0.007,
+          "AvailableAtEndMiB": 774.9
+        },
+        "1295x989": {
+          "IntervalIncludingResizeSeconds": 12.75,
+          "CpuSomeSeconds": 5.326,
+          "MemorySomeSeconds": 0.0,
+          "IoSomeSeconds": 0.002,
+          "AvailableAtEndMiB": 740.7
+        },
+        "1920x1080": {
+          "IntervalIncludingResizeSeconds": 13.25,
+          "CpuSomeSeconds": 6.658,
+          "MemorySomeSeconds": 0.0,
+          "IoSomeSeconds": 0.031,
+          "AvailableAtEndMiB": 722.2
+        }
+      },
+      "RenderThreadSampling": {
+        "Scope": "Two threads, 12 s with 1080p Markor, CPU-clock, inclusive samples",
+        "Samples": 2407,
+        "LostSamples": 0,
+        "AddressSpaceStreamReadFullyPercent": {
+          "RenderEngine": 50.48,
+          "RenderThread": 38.51
+        },
+        "RenderEngineVkGetFenceStatusPercent": 31.62,
+        "RenderThreadQueueWaitIdlePercent": 22.97
+      },
+      "Launch": {
+        "PairedWarmCliMediansMs": {
+          "Old": {
+            "QueryMs": 261,
+            "ClientToObservedFrameMs": 1476,
+            "ExternalLaunchToStatusAndFrameMs": 1664
+          },
+          "New": {
+            "QueryMs": 143,
+            "ClientToObservedFrameMs": 1398,
+            "ExternalLaunchToStatusAndFrameMs": 1597
+          }
+        },
+        "TrialsPerCli": 3,
+        "GuiWarmMs": [
+          1640,
+          1886,
+          1666
+        ],
+        "GuiColdAppOnBootedGuestMs": [
+          2752,
+          2011,
+          2027
+        ],
+        "ColdFirstHelperCacheMiss": true,
+        "OldFourArgumentHelperPassed": true,
+        "NewFiveArgumentHelperPassed": true,
+        "ActivationReusedWindow": true,
+        "Apps": [
+          "net.gsantner.markor",
+          "org.fossify.math"
+        ],
+        "ForceStopVerified": true
+      },
+      "BackgroundTest": "Only in this guest, stopped restarting virtual RIL and Thread HAL before GUI measurements. OpenThread daemon was automatically started again. No persistent change. No material 1080p difference.",
+      "Shutdown": {
+        "Exit": 0,
+        "Ms": 7566,
+        "PowerDownObserved": true,
+        "ServiceGone": true,
+        "HostProcessGone": true
+      }
+    },
+    "BootProfileChanged": false
+  },
+  "ExternalSyncExperiment": {
+    "BuildMacro": "GFXSTREAM_UNSTABLE_VULKAN_EXTERNAL_SYNC=1",
+    "RendererSha256": "1e338925ee5df1db3ae8a7c7a7f81a1d361382173af05bff33a6b201c48182d5",
+    "CapsetAdvertisement": "Compiled renderer reports VulkanExternalSync enabled and sets virtio-gpu externalSync=1",
+    "PublicMemoryImport": false,
+    "RawIcdExport": "vkGetMemoryFdKHR export present",
+    "RawIcdCallResult": "VK_ERROR_OUT_OF_HOST_MEMORY (-1) on ordinary non-exported allocation",
+    "GuestRun": "Not completed because the UAC request was canceled before the 2 GiB guest started",
+    "StableRendererChanged": false,
+    "OriginalAndroidDiskChanged": false,
+    "NextUse": "Run the isolated DLL with -ExternalSync after UAC approval, then compare simpleperf fence polling and Markor frame stats"
+  }
+}

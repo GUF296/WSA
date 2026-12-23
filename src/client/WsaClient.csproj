@@ -1,0 +1,17 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <Import Project="../shared/Desktop.props"/>
+  <PropertyGroup>
+    <DefineConstants>$(DefineConstants);WSA_GUI</DefineConstants>
+    <StartupObject>WsaClient</StartupObject>
+    <WinMetadata>$(SystemRoot)\System32\WinMetadata</WinMetadata>
+  </PropertyGroup>
+  <ItemGroup>
+    <Reference Include="System.Numerics"/>
+    <Reference Include="System.Numerics.Vectors"/>
+    <Reference Include="System.Runtime"/>
+    <Reference Include="System.Runtime.WindowsRuntime"/>
+    <Reference Include="$(WinMetadata)\Windows.UI.winmd;$(WinMetadata)\Windows.System.winmd;$(WinMetadata)\Windows.Foundation.winmd;$(WinMetadata)\Windows.ApplicationModel.winmd">
+      <Private>false</Private>
+    </Reference>
+  </ItemGroup>
+</Project>

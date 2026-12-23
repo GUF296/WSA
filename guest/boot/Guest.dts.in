@@ -1,0 +1,89 @@
+/dts-v1/;
+
+/ {
+    compatible = "piano,gunyah-guest";
+    model = "Piano Gunyah ARM64 Guest";
+    #address-cells = <2>;
+    #size-cells = <2>;
+    interrupt-parent = <&gic>;
+
+    aliases { serial0 = &uart; };
+    chosen {
+        stdout-path = "serial0:115200n8";
+        bootargs = "earlycon=pl011,mmio32,0x9000000 console=ttyAMA0,115200n8 rdinit=/init maxcpus=@CPU_COUNT@ loglevel=6@BOOTARGS@";
+        @INITRD@
+        @FRAMEBUFFER@
+    };
+    // Piano RM resolves the guest RAM by the exact path /memory.
+    memory {
+        device_type = "memory";
+        reg = <0 0x80000000 @RAM@>;
+    };
+    cpus {
+        #address-cells = <2>;
+        #size-cells = <0>;
+        cpu@0 {
+            device_type = "cpu";
+            compatible = "arm,armv8";
+            reg = <0 0>;
+            enable-method = "psci";
+        };@SECONDARY_CPU@
+    };
+    psci {
+        compatible = "arm,psci-1.0", "arm,psci-0.2";
+        method = "hvc";
+    };
+    gic: intc@3fff0000 {
+        compatible = "arm,gic-v3";
+        #address-cells = <0>;
+        #interrupt-cells = <3>;
+        interrupt-controller;
+        reg = <0 0x3fff0000 0 0x10000>, <0 @GICR_BASE@ 0 @GICR_BYTES@>;
+        #redistributor-regions = <1>;
+        redistributor-stride = <0 0x20000>;
+    };
+    timer {
+        compatible = "arm,armv8-timer";
+        interrupts = <1 13 4>, <1 14 4>, <1 11 4>, <1 10 4>;
+        always-on;
+    };
+    clock: uart-clock {
+        compatible = "fixed-clock";
+        #clock-cells = <0>;
+        clock-frequency = <24000000>;
+    };
+    uart: serial@9000000 {
+        compatible = "arm,pl011", "arm,primecell";
+        reg = <0 0x09000000 0 0x1000>;
+        interrupts = <0 1 1>;
+        clocks = <&clock>, <&clock>;
+        clock-names = "uartclk", "apb_pclk";
+    };
+    @DEVICES@
+    gunyah-vm-config {
+        compatible = "gunyah-vm-config";
+        image-name = "@IMAGE_NAME@";
+        os-type = "linux";
+        vm-type = "aarch64-guest";
+        memory {
+            #address-cells = <2>;
+            #size-cells = <2>;
+            base-address = <0 0x80000000>;
+            size-max = <@MAX_RAM@>;
+        };
+        interrupts { config = &gic; };
+        vcpus { affinity = "proxy"; };
+        vdevices {
+            generate = "/hypervisor";
+            @VDEVICES@
+            serial-input {
+                label = <1>;
+                generate = "/hypervisor/serial-input";
+                vdevice-type = "doorbell";
+                peer-default;
+                source-can-clear;
+                interrupts = <0 1 1>;
+            };
+        };
+    };
+};

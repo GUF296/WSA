@@ -1,0 +1,87 @@
+--- a/host/vulkan/vk_common_operations.cpp
++++ b/host/vulkan/vk_common_operations.cpp
+@@ -2236,6 +2236,84 @@ struct ProducerTest {
+             emu.reacquireStagedProducer(id,w+1,h,device,p.image,VK_NULL_HANDLE,p.memory,p.pixels,p.pitch) ||
+             !read()) GFXSTREAM_FATAL("Bad AHB lease admission");
+         check();
++        // Keep the consumer VkImage and layout constant across different
++        // releases of the app buffer, matching native RenderEngine's cache.
++        if (gfxstream::base::getEnvironmentVariable("WSA_TEST_SF_SAMPLED") == "1" &&
++            images.size() == 1) {
++            ProducerTest other;
++            other.lazy = true;
++            other.init(emu);
++            auto& d = other.vk;
++            auto dest = other.device;
++            auto upload = reinterpret_cast<PFN_vkCopyMemoryToImageEXT>(
++                d.vkGetDeviceProcAddr(dest,"vkCopyMemoryToImageEXT"));
++            auto transition = reinterpret_cast<PFN_vkTransitionImageLayoutEXT>(
++                d.vkGetDeviceProcAddr(dest,"vkTransitionImageLayoutEXT"));
++            if (!upload || !transition) GFXSTREAM_FATAL("Missing host image commands");
++            VkImageCreateInfo ci = {.sType=VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
++                .imageType=VK_IMAGE_TYPE_2D, .format=p.format, .extent={w,h,1},
++                .mipLevels=1, .arrayLayers=1, .samples=VK_SAMPLE_COUNT_1_BIT,
++                .tiling=VK_IMAGE_TILING_OPTIMAL, .usage=VK_IMAGE_USAGE_HOST_TRANSFER_BIT_EXT |
++                    VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
++                .sharingMode=VK_SHARING_MODE_EXCLUSIVE, .initialLayout=VK_IMAGE_LAYOUT_UNDEFINED};
++            VkImage texture;
++            VK_CHECK(d.vkCreateImage(dest,&ci,nullptr,&texture));
++            VkMemoryRequirements req{};
++            d.vkGetImageMemoryRequirements(dest,texture,&req);
++            uint32_t ix = 0;
++            while (ix < 32 && !(req.memoryTypeBits & (1u << ix))) ++ix;
++            if (ix == 32) GFXSTREAM_FATAL("No memory for sampled test");
++            const VkMemoryAllocateInfo ai = {.sType=VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
++                .allocationSize=req.size, .memoryTypeIndex=ix};
++            VkDeviceMemory allocation;
++            VK_CHECK(d.vkAllocateMemory(dest,&ai,nullptr,&allocation));
++            VK_CHECK(d.vkBindImageMemory(dest,texture,allocation,0));
++            VkHostImageLayoutTransitionInfoEXT change = {
++                .sType=VK_STRUCTURE_TYPE_HOST_IMAGE_LAYOUT_TRANSITION_INFO_EXT,
++                .image=texture, .oldLayout=VK_IMAGE_LAYOUT_UNDEFINED,
++                .newLayout=VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
++                .subresourceRange={VK_IMAGE_ASPECT_COLOR_BIT,0,1,0,1}};
++            VK_CHECK(transition(dest,1,&change));
++            const uint32_t original = 0xff5c4400u | red;
++            auto* marker = reinterpret_cast<uint32_t*>(p.pixels + (h-1)*p.pitch) + (w-1);
++            const VkImageToMemoryCopyEXT out = {
++                .sType=VK_STRUCTURE_TYPE_IMAGE_TO_MEMORY_COPY_EXT, .pHostPointer=consumer.data(),
++                .memoryRowLength=static_cast<uint32_t>(stride/4), .memoryImageHeight=h,
++                .imageSubresource={VK_IMAGE_ASPECT_COLOR_BIT,0,0,1}, .imageExtent={w,h,1}};
++            VkCopyImageToMemoryInfoEXT get = {
++                .sType=VK_STRUCTURE_TYPE_COPY_IMAGE_TO_MEMORY_INFO_EXT, .srcImage=texture,
++                .srcImageLayout=change.newLayout, .regionCount=1, .pRegions=&out};
++            double elapsed = 0;
++            for (uint32_t k=0;k<12;++k) {
++                if (k == 6) {
++                    change.oldLayout=change.newLayout;
++                    change.newLayout=VK_IMAGE_LAYOUT_GENERAL;
++                    VK_CHECK(transition(dest,1,&change));
++                    get.srcImageLayout=change.newLayout;
++                }
++                if (!take(p.image,p.memory,p.pixels,p.pitch)) GFXSTREAM_FATAL("SF lease lost");
++                *marker = original ^ (k+1);
++                if (!emu.publishWindowProducer(id,w,h,p,true)) GFXSTREAM_FATAL("SF release failed");
++                const auto begin = std::chrono::steady_clock::now();
++                if (!emu.uploadSampledProducer(id,w,h,p.format,dest,texture,change.newLayout,upload))
++                    GFXSTREAM_FATAL("Failed cached SF update");
++                elapsed += std::chrono::duration<double,std::micro>(
++                    std::chrono::steady_clock::now()-begin).count();
++                std::fill(consumer.begin(),consumer.end(),0x55);
++                VK_CHECK(other.readback(dest,&get));
++                auto* last = reinterpret_cast<uint32_t*>(consumer.data() + (h-1)*stride) + (w-1);
++                if (*last != *marker) GFXSTREAM_FATAL("Stale cached SF pixel");
++                *last = original;
++                check();
++            }
++            if (!take(p.image,p.memory,p.pixels,p.pitch)) GFXSTREAM_FATAL("SF take failed");
++            *marker = original;
++            if (!emu.publishWindowProducer(id,w,h,p,true)) GFXSTREAM_FATAL("SF restore failed");
++            GFXSTREAM_INFO("WSA SF test size=%ux%u frames=12 layouts=2 meanUs=%.2f",w,h,elapsed/12);
++            d.vkDestroyImage(dest,texture,nullptr);
++            d.vkFreeMemory(dest,allocation,nullptr);
++            other.clear(emu,false);
++        }
+         if (!take(p.image,p.memory,p.pixels,p.pitch) || read() ||
+             take(p.image,p.memory,p.pixels,p.pitch)) GFXSTREAM_FATAL("Stale AHB lease");
+         if (!emu.publishWindowProducer(id,w,h,p,true)) GFXSTREAM_FATAL("AHB republish failed");

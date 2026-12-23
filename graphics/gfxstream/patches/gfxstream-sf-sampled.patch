@@ -1,0 +1,326 @@
+--- a/host/vulkan/color_buffer_vk.h
++++ b/host/vulkan/color_buffer_vk.h
+@@ -178,6 +178,7 @@ struct MappedImageAccess {
+     bool requested = false;
+     bool posted = false;
+     bool replacing = false;
++    uint64_t generation = 0;
+     WindowProducer producer;
+     uint8_t* canonical = nullptr;
+     size_t pitch = 0, row = 0;
+--- a/host/vulkan/vk_common_operations.h
++++ b/host/vulkan/vk_common_operations.h
+@@ -248,6 +248,10 @@ class VkEmulation {
+     void removePresentWindow(FBNativeWindowType window);
+     static bool producerWindowsEnabled();
+     static bool ahbLeaseEnabled();
++    bool uploadSampledProducer(uint32_t id, uint32_t width, uint32_t height, VkFormat format,
++                               VkDevice device, VkImage image, VkImageLayout layout,
++                               PFN_vkCopyMemoryToImageEXT upload, uint64_t lastGeneration,
++                               uint64_t* observedGeneration);
+     bool windowProducerRequested(uint32_t id);
+     bool publishWindowProducer(uint32_t id, uint32_t width, uint32_t height,
+                                const WindowProducer& producer, bool intermediate = false);
+--- a/host/vulkan/vk_common_operations.cpp
++++ b/host/vulkan/vk_common_operations.cpp
+@@ -2021,6 +2021,47 @@ bool VkEmulation::ahbLeaseEnabled() {
+     return enabled && producerWindowsEnabled();
+ }
+ 
++// Native RenderEngine can sample the same shader-read texture indefinitely
++// without another layout transition. Read the completed app producer under
++// its lease. The consumer is a private, idle host-transfer image, never WSI.
++bool VkEmulation::uploadSampledProducer(uint32_t id, uint32_t width, uint32_t height,
++                                        VkFormat format, VkDevice device, VkImage image,
++                                        VkImageLayout layout, PFN_vkCopyMemoryToImageEXT upload,
++                                        uint64_t lastGeneration, uint64_t* observedGeneration) {
++    if (!device || !image || !upload || !width || !height || !ahbLeaseEnabled() ||
++        format != VK_FORMAT_R8G8B8A8_UNORM ||
++        (layout != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL && layout != VK_IMAGE_LAYOUT_GENERAL))
++        return false;
++    std::lock_guard<std::mutex> lock(mMutex);
++    const auto* info = gfxstream::base::find(mColorBuffers, id);
++    if (!info || !info->linearLock || info->width != width || info->height != height ||
++        info->imageCreateInfoShallow.format != format) return false;
++    auto& access = *info->linearLock;
++    std::lock_guard<std::mutex> lease(access.mutex);
++    const auto& p = access.producer;
++    if (observedGeneration) *observedGeneration = access.generation;
++    if (access.generation == lastGeneration && lastGeneration != 0) return true;
++    if (access.retired || access.replacing || !p.image || p.device == device ||
++        !p.pixels || p.tiling != VK_IMAGE_TILING_LINEAR || p.lazyRead || p.format != format ||
++        p.pitch < size_t(width)*4 || (p.pitch & 3) || p.pitch/4 > UINT32_MAX) return false;
++    access.finishLocked();
++    const VkMemoryToImageCopyEXT region = {
++        .sType = VK_STRUCTURE_TYPE_MEMORY_TO_IMAGE_COPY_EXT,
++        .pHostPointer = p.pixels,
++        .memoryRowLength = static_cast<uint32_t>(p.pitch/4),
++        .memoryImageHeight = height,
++        .imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT,0,0,1},
++        .imageExtent = {width,height,1},
++    };
++    const VkCopyMemoryToImageInfoEXT ci = {
++        .sType = VK_STRUCTURE_TYPE_COPY_MEMORY_TO_IMAGE_INFO_EXT,
++        .dstImage = image, .dstImageLayout = layout, .regionCount = 1, .pRegions = &region,
++    };
++    const auto result = upload(device,&ci);
++    if (result != VK_SUCCESS) GFXSTREAM_ERROR("WSA sampled AHB upload failed %d",result);
++    return result == VK_SUCCESS;
++}
++
+ bool VkEmulation::windowProducerRequested(uint32_t id) {
+     std::lock_guard<std::mutex> lock(mMutex);
+     auto* info = gfxstream::base::find(mColorBuffers, id);
+@@ -2091,6 +2132,7 @@ bool VkEmulation::publishWindowProducer(uint32_t id, uint32_t width, uint32_t he
+     access.finishLocked();
+     access.producer = p;
+     access.replacing = false;
++    ++access.generation;
+     access.posted = false;
+     mColorBufferReadbackCache.erase(id);
+     return true;
+--- a/host/vulkan/vk_decoder_global_state.cpp
++++ b/host/vulkan/vk_decoder_global_state.cpp
+@@ -3239,6 +3239,7 @@ class VkDecoderGlobalState::Impl {
+         static const bool tryOptimal = gfxstream::base::getEnvironmentVariable(
+             "GFXSTREAM_GUNYAH_OPTIMAL_WINDOW") == "1";
+         bool useHostCopy = false;
++        bool sfShaderRead = false, sfGeneral = false;
+         if (tryOptimal && stagesColorBuffers() && VkEmulation::producerWindowsEnabled() &&
+             vk->vkGetPhysicalDeviceProperties2 && vk->vkGetPhysicalDeviceFeatures2 &&
+             vk->vkGetPhysicalDeviceImageFormatProperties && vk->vkGetDeviceProcAddr &&
+@@ -3265,8 +3266,14 @@ class VkDecoderGlobalState::Impl {
+                 if (hostCopy.hostImageCopy && props.properties.apiVersion >= VK_API_VERSION_1_3 &&
+                     props.properties.vendorID == 0x5143 && caps.copySrcLayoutCount) {
+                     std::vector<VkImageLayout> layouts(caps.copySrcLayoutCount);
++                    std::vector<VkImageLayout> destinations(caps.copyDstLayoutCount);
+                     caps.pCopySrcLayouts = layouts.data();
++                    caps.pCopyDstLayouts = destinations.data();
+                     vk->vkGetPhysicalDeviceProperties2(physicalDevice, &props);
++                    sfShaderRead = std::find(destinations.begin(), destinations.end(),
++                        VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) != destinations.end();
++                    sfGeneral = std::find(destinations.begin(), destinations.end(),
++                        VK_IMAGE_LAYOUT_GENERAL) != destinations.end();
+                     useHostCopy = std::find(layouts.begin(), layouts.end(),
+                                              VK_IMAGE_LAYOUT_GENERAL) != layouts.end();
+                 }
+@@ -3390,6 +3397,15 @@ class VkDecoderGlobalState::Impl {
+             deviceInfo.ahbReadback = reinterpret_cast<PFN_vkCopyImageToMemoryEXT>(
+                 vk->vkGetDeviceProcAddr(*pDevice, "vkCopyImageToMemoryEXT"));
+             deviceInfo.ahbQuery = vk->vkGetPhysicalDeviceImageFormatProperties;
++            if (VkEmulation::ahbLeaseEnabled() && instanceInfo.applicationName == "surfaceflinger" &&
++                instanceInfo.engineName == "android platform" && (sfShaderRead || sfGeneral)) {
++                deviceInfo.sfUpload = reinterpret_cast<PFN_vkCopyMemoryToImageEXT>(
++                    vk->vkGetDeviceProcAddr(*pDevice, "vkCopyMemoryToImageEXT"));
++                deviceInfo.sfShaderRead = sfShaderRead;
++                deviceInfo.sfGeneral = sfGeneral;
++                GFXSTREAM_INFO("WSA SF sampled device=%p upload=%d shader=%d general=%d",
++                               *pDevice,deviceInfo.sfUpload != nullptr,sfShaderRead,sfGeneral);
++            }
+         }
+         if (tryOptimal)
+             GFXSTREAM_INFO("WSA optimal window device=%p hostReadback=%d", *pDevice,
+@@ -4440,7 +4456,8 @@ class VkDecoderGlobalState::Impl {
+                 privateCreateInfo.samples == VK_SAMPLE_COUNT_1_BIT &&
+                 privateCreateInfo.mipLevels == 1 && privateCreateInfo.arrayLayers == 1 &&
+                 privateCreateInfo.format == VK_FORMAT_R8G8B8A8_UNORM &&
+-                (privateCreateInfo.usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) &&
++                ((privateCreateInfo.usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) ||
++                 (deviceInfo->sfUpload && (privateCreateInfo.usage & VK_IMAGE_USAGE_SAMPLED_BIT))) &&
+                 !(privateCreateInfo.usage & VK_IMAGE_USAGE_HOST_TRANSFER_BIT_EXT) &&
+                 !(privateCreateInfo.flags & (VK_IMAGE_CREATE_PROTECTED_BIT |
+                     VK_IMAGE_CREATE_SPARSE_BINDING_BIT | VK_IMAGE_CREATE_DISJOINT_BIT))) {
+@@ -11388,6 +11405,13 @@ class VkDecoderGlobalState::Impl {
+         std::unordered_set<HandleType> acquiredColorBuffers;
+         std::unordered_set<HandleType> releasedColorBuffers;
+ #ifdef _WIN32
++        std::unordered_set<VkImage> cachedSamples;
++        std::unordered_set<VkImage> sampleWriters;
++        static const bool sampleTrace = gfxstream::base::getEnvironmentVariable(
++            "GFXSTREAM_GUNYAH_TRACE_MEMORY") == "1";
++        static thread_local uint64_t sampleSubmits = 0;
++        bool traceSample = false;
++        unsigned sampleSets = 0, sampleWrites = 0, sampleImports = 0;
+         std::unordered_set<VkImage> stagedColorBufferUploads;
+         std::unordered_set<VkImage> stagedColorBufferDownloads;
+         std::unordered_set<VkImage> deferredDownloads;
+@@ -11457,10 +11481,61 @@ class VkDecoderGlobalState::Impl {
+             deviceOpTracker = deviceInfo->deviceOpTracker;
+ 
+ #ifdef _WIN32
++            if (sampleTrace && deviceInfo->sfUpload)
++                traceSample = (++sampleSubmits <= 5 || (sampleSubmits & 127) == 0);
+             for (uint32_t i = 0; i < submitCount; ++i) {
+                 for (uint32_t j = 0; j < getCommandBufferCount(pSubmits[i]); ++j) {
+                     const auto* cmd = gfxstream::base::find(mCommandBufferInfo, getCommandBuffer(pSubmits[i], j));
+                     if (!cmd) continue;
++                    if (deviceInfo->sfUpload && !sharedQueue) {
++                        const auto collect = [&](const CommandBufferInfo* buf) {
++                            if (!buf || buf->device != device) return;
++                            // An imported app buffer can carry COLOR_ATTACHMENT usage
++                            // because its producer renders to it. Exclude actual writes
++                            // from both primary and secondary command buffers here.
++                            sampleWriters.insert(buf->renderedShadowImages.begin(),buf->renderedShadowImages.end());
++                            sampleWriters.insert(buf->stagedColorBufferDownloads.begin(),buf->stagedColorBufferDownloads.end());
++                            sampleWriters.insert(buf->stagedColorBufferUploads.begin(),buf->stagedColorBufferUploads.end());
++                            for (const auto set : buf->allDescriptorSets) {
++                                ++sampleSets;
++                                const auto* ds = gfxstream::base::find(mDescriptorSetInfo,set);
++                                if (!ds || ds->device != device) continue;
++                                for (const auto& binding : ds->allWrites) {
++                                    for (const auto& entry : binding) {
++                                        const auto& w = entry.second;
++                                        ++sampleWrites;
++                                        if (!w.boundColorBuffer ||
++                                            w.writeType != DescriptorSetInfo::DescriptorWriteType::ImageInfo ||
++                                            (w.descriptorType != VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER &&
++                                             w.descriptorType != VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE) ||
++                                            w.alives.empty() || std::any_of(w.alives.begin(),w.alives.end(),
++                                                [](const auto& a) { return a.expired(); })) continue;
++                                        const auto* view = gfxstream::base::find(mImageViewInfo,w.imageInfo.imageView);
++                                        if (!view || view->device != device ||
++                                            view->boundColorBuffer != w.boundColorBuffer) continue;
++                                        const auto* img = gfxstream::base::find(mImageInfo,view->image);
++                                        if (!img || img->device != device || img->boundColorBuffer != w.boundColorBuffer)
++                                            continue;
++                                        ++sampleImports;
++                                        // A barrier recorded inside this submit can change the
++                                        // layout at draw time. Host writes use the previous
++                                        // completed layout, not the future descriptor layout.
++                                        if (w.imageInfo.imageLayout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL ||
++                                            w.imageInfo.imageLayout == VK_IMAGE_LAYOUT_GENERAL ||
++                                            w.imageInfo.imageLayout == VK_IMAGE_LAYOUT_READ_ONLY_OPTIMAL)
++                                            cachedSamples.insert(view->image);
++                                        if (traceSample && sampleImports <= 2)
++                                            GFXSTREAM_INFO("WSA SF import cb=%u usage=%x layout=%d sample=%d format=%d",
++                                                *img->boundColorBuffer,img->imageCreateInfoShallow.usage,
++                                                img->layout,w.imageInfo.imageLayout,img->imageCreateInfoShallow.format);
++                                    }
++                                }
++                            }
++                        };
++                        collect(cmd);
++                        for (auto sub : cmd->subCmds)
++                            collect(gfxstream::base::find(mCommandBufferInfo,sub));
++                    }
+                     stagedColorBufferUploads.insert(cmd->stagedColorBufferUploads.begin(),
+                                                      cmd->stagedColorBufferUploads.end());
+                     // Preserve submit order. A subsequent normal release supersedes
+@@ -11562,6 +11637,59 @@ class VkDecoderGlobalState::Impl {
+ #ifdef _WIN32
+         if (!canDispatch && (!stagedColorBufferUploads.empty() || !stagedColorBufferDownloads.empty()))
+             return VK_ERROR_FEATURE_NOT_PRESENT;
++        if (traceSample)
++            GFXSTREAM_INFO("WSA SF submit seq=%llu shared=%d dispatch=%d sets=%u writes=%u imports=%u sampled=%u writers=%u",
++                (unsigned long long)sampleSubmits,sharedQueue,canDispatch,sampleSets,sampleWrites,
++                sampleImports,(unsigned)cachedSamples.size(),(unsigned)sampleWriters.size());
++        // Cached Skia sampled textures may not emit an acquire barrier when
++        // reused. Only touch read-only imports on a single non-virtual queue
++        // after all prior work on that queue has completed. Never issue a
++        // host write over an in-flight sample, an attachment or a normal upload.
++        if (canDispatch && !cachedSamples.empty()) {
++            deviceOpTracker->PollAndProcessGarbage();
++            std::lock_guard<std::mutex> lock(mMutex);
++            auto* d = gfxstream::base::find(mDeviceInfo,device);
++            if (!d) return VK_ERROR_DEVICE_LOST;
++            const bool single = d->queues.size() == 1 &&
++                d->queues.begin()->second.size() == 1 && d->queues.begin()->second.front() == queue;
++            const bool idle = !d->sfSubmitted || IsDone(*d->sfSubmitted);
++            static thread_local uint64_t candidates = 0, refreshed = 0, busy = 0;
++            for (const VkImage image : cachedSamples) {
++                if (sampleWriters.count(image) || stagedColorBufferUploads.count(image) ||
++                    stagedColorBufferDownloads.count(image)) continue;
++                auto* info = gfxstream::base::find(mImageInfo,image);
++                if (!info || info->device != device || !info->boundColorBuffer) continue;
++                const auto& desc = info->imageCreateInfoShallow;
++                auto* shadow = std::get_if<ImageInfo::ShadowedImageMemory>(&info->memoryState);
++                if (traceSample)
++                    GFXSTREAM_INFO("WSA SF shadow cb=%u row=%llu transfer=%d match=%d idle=%d single=%d",
++                        *info->boundColorBuffer,(unsigned long long)(shadow ? shadow->stagingRowPitch : 0),
++                        shadow && shadow->ahbReadback,shadow && shadow->optimalImage == image,idle,single);
++                if (!shadow || !shadow->stagingRowPitch || !shadow->ahbReadback ||
++                    shadow->optimalImage != image || !(desc.usage & VK_IMAGE_USAGE_HOST_TRANSFER_BIT_EXT) ||
++                    !(desc.usage & VK_IMAGE_USAGE_SAMPLED_BIT) ||
++                    (desc.usage & (VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT)) ||
++                    !((d->sfShaderRead && info->layout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) ||
++                      (d->sfGeneral && info->layout == VK_IMAGE_LAYOUT_GENERAL))) continue;
++                ++candidates;
++                if (!single || !idle) ++busy;
++                else {
++                    uint64_t observed = 0;
++                    if (m_vkEmulation->uploadSampledProducer(*info->boundColorBuffer,
++                             desc.extent.width,desc.extent.height,desc.format,device,image,
++                             info->layout,d->sfUpload,shadow->sampledGeneration,&observed)) {
++                        if (observed != shadow->sampledGeneration) {
++                            shadow->sampledGeneration = observed;
++                            ++refreshed;
++                        }
++                    }
++                }
++                if ((candidates & 127) == 1)
++                    GFXSTREAM_INFO("WSA SF cached device=%p candidates=%llu refreshed=%llu busy=%llu single=%d",
++                        device,(unsigned long long)candidates,(unsigned long long)refreshed,
++                        (unsigned long long)busy,single);
++            }
++        }
+         for (const VkImage image : stagedColorBufferUploads) {
+             if (!syncStagedColorBuffer(device, image, true, VK_NULL_HANDLE, false,
+                                        stagedColorBufferDownloads.count(image) != 0)) {
+@@ -11638,6 +11766,10 @@ class VkDecoderGlobalState::Impl {
+ 
+         {
+             std::lock_guard<std::mutex> lock(mMutex);
++#ifdef _WIN32
++            if (auto* d = gfxstream::base::find(mDeviceInfo,device); d && d->sfUpload)
++                d->sfSubmitted = queueCompletedWaitable;
++#endif
+             // Update image layouts
+             for (uint32_t i = 0; i < submitCount; i++) {
+                 for (int j = 0; j < getCommandBufferCount(pSubmits[i]); j++) {
+@@ -12373,7 +12505,11 @@ class VkDecoderGlobalState::Impl {
+         // Avoid tracking allDescriptorSets and mutex lock, as it's only read during queue
+         // submit when !mGuestVulkanOnly (for GL/ColorBuffer interop sync), while
+         // compute-rebind state is only needed for VK_PIPELINE_BIND_POINT_COMPUTE.
+-        const bool needTrackAllSets = !mGuestVulkanOnly;
++        bool needTrackAllSets = !mGuestVulkanOnly;
++#ifdef _WIN32
++        needTrackAllSets |= VkEmulation::ahbLeaseEnabled() &&
++                            pipelineBindPoint == VK_PIPELINE_BIND_POINT_GRAPHICS;
++#endif
+         const bool needTrackComputeRebind = (pipelineBindPoint == VK_PIPELINE_BIND_POINT_COMPUTE);
+         if (!needTrackAllSets && !needTrackComputeRebind) {
+             return;
+@@ -12383,6 +12519,12 @@ class VkDecoderGlobalState::Impl {
+         if (!cmdBufferInfo) {
+             return;
+         }
++#ifdef _WIN32
++        if (needTrackAllSets && mGuestVulkanOnly) {
++            auto* dev = gfxstream::base::find(mDeviceInfo,cmdBufferInfo->device);
++            needTrackAllSets = dev && dev->sfUpload;
++        }
++#endif
+         if (needTrackAllSets) {
+             cmdBufferInfo->allDescriptorSets.insert(pDescriptorSets,
+                                                     pDescriptorSets + descriptorSetCount);
+--- a/host/vulkan/vk_decoder_internal_structs.h
++++ b/host/vulkan/vk_decoder_internal_structs.h
+@@ -318,6 +318,10 @@ struct DeviceInfo {
+     StagedImagePool stagedPool;
+     PFN_vkCopyImageToMemoryEXT ahbReadback = nullptr;
+     PFN_vkGetPhysicalDeviceImageFormatProperties ahbQuery = nullptr;
++    PFN_vkCopyMemoryToImageEXT sfUpload = nullptr;
++    std::optional<DeviceOpWaitable> sfSubmitted;
++    bool sfShaderRead = false;
++    bool sfGeneral = false;
+ #endif
+     std::unordered_map<uint32_t, std::vector<VkQueue>> queues;
+     std::vector<std::string> enabledExtensionNames;
+@@ -523,6 +527,7 @@ struct ImageInfo {
+         PFN_vkCopyImageToMemoryEXT ahbReadback = nullptr;
+         VkDeviceSize stagingOffset = 0;
+         VkDeviceSize stagingRowPitch = 0;
++        uint64_t sampledGeneration = 0;
+         VkDeviceSize reusableOptimalBytes = 0;
+         uint32_t optimalType = 0;
+         // Android may free the guest allocation before destroying its image.

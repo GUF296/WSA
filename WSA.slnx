@@ -1,0 +1,9 @@
+<Solution>
+  <Folder Name="/Windows/">
+    <Project Path="src/client/WsaClient.csproj" />
+    <Project Path="src/cli/WsaCli.csproj" />
+    <Project Path="src/window/WsaDirectWindow.csproj" />
+    <Project Path="src/adb/WsaAdbBridge.csproj" />
+    <Project Path="src/host/WsaGunyahHost.csproj" />
+  </Folder>
+</Solution>

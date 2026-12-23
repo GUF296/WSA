@@ -1,0 +1,32 @@
+--- a/host/vulkan/vk_decoder_global_state.cpp
++++ b/host/vulkan/vk_decoder_global_state.cpp
+@@ -11964,6 +11964,29 @@ class VkDecoderGlobalState::Impl {
+         // other fences/work. It should not hold the queue lock/ql while waiting to allow
+         // submissions and other operations on the virtualized queue
+ 
++        // SurfaceFlinger uses queue-idle as a frame boundary. Its queue
++        // submissions already publish a decoder fence waitable. Waiting on
++        // that local future avoids another guest-to-host vkQueueWaitIdle
++        // round trip while retaining the native call for every other device.
++#ifdef _WIN32
++        if (device != VK_NULL_HANDLE) {
++            std::optional<DeviceOpWaitable> latest;
++            DeviceOpTrackerPtr tracker;
++            {
++                std::lock_guard<std::mutex> lock(mMutex);
++                auto* d = gfxstream::base::find(mDeviceInfo, device);
++                if (d && d->sfUpload && d->sfSubmitted) {
++                    latest = d->sfSubmitted;
++                    tracker = d->deviceOpTracker;
++                }
++            }
++            if (latest) {
++                latest->wait();
++                if (tracker) tracker->PollAndProcessGarbage();
++                return VK_SUCCESS;
++            }
++        }
++#endif
+         VkResult res;
+         {
+             std::lock_guard<std::mutex> queueLock(*queueMutex);

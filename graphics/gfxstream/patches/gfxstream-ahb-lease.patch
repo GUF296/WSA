@@ -1,0 +1,160 @@
+--- a/host/vulkan/vk_common_operations.cpp
++++ b/host/vulkan/vk_common_operations.cpp
+@@ -2015,6 +2015,12 @@ bool VkEmulation::producerWindowsEnabled() {
+     return enabled;
+ }
+ 
++bool VkEmulation::ahbLeaseEnabled() {
++    static const bool enabled = gfxstream::base::getEnvironmentVariable(
++        "GFXSTREAM_GUNYAH_AHB_LEASE") == "1";
++    return enabled && producerWindowsEnabled();
++}
++
+ bool VkEmulation::windowProducerRequested(uint32_t id) {
+     std::lock_guard<std::mutex> lock(mMutex);
+     auto* info = gfxstream::base::find(mColorBuffers, id);
+@@ -2024,7 +2030,7 @@ bool VkEmulation::windowProducerRequested(uint32_t id) {
+ }
+ 
+ bool VkEmulation::publishWindowProducer(uint32_t id, uint32_t width, uint32_t height,
+-                                         const WindowProducer& p) {
++                                         const WindowProducer& p, bool intermediate) {
+     if (!producerWindowsEnabled() || !p.instance || !p.physical || !p.device || !p.queue ||
+         !p.queueMutex || !p.image || !p.memory || !p.pixels ||
+         (p.layout != VK_IMAGE_LAYOUT_GENERAL && p.layout != VK_IMAGE_LAYOUT_PRESENT_SRC_KHR) ||
+@@ -2040,7 +2046,11 @@ bool VkEmulation::publishWindowProducer(uint32_t id, uint32_t width, uint32_t he
+     static const bool reuse = gfxstream::base::getEnvironmentVariable(
+         "GFXSTREAM_GUNYAH_REUSE_WINDOW") == "1";
+     bool warm = false;
+-    if (reuse && (p.tiling == VK_IMAGE_TILING_LINEAR || p.lazyRead)) {
++    // A completed, host-owned AHB shadow can also feed another guest VkDevice.
++    // This does not make the buffer a requested display target.
++    const bool handoff = intermediate && ahbLeaseEnabled() &&
++        p.tiling == VK_IMAGE_TILING_LINEAR && p.layout == VK_IMAGE_LAYOUT_GENERAL && !p.lazyRead;
++    if (!handoff && reuse && (p.tiling == VK_IMAGE_TILING_LINEAR || p.lazyRead)) {
+         // Take a snapshot before acquiring the ColorBuffer or image locks.
+         // A queue release must never block on a concurrent window teardown.
+         std::unique_lock<std::mutex> windows(mWindowMutex, std::try_to_lock);
+@@ -2077,7 +2087,7 @@ bool VkEmulation::publishWindowProducer(uint32_t id, uint32_t width, uint32_t he
+         info->currentQueueFamilyIndex != mQueueFamilyIndex) return false;
+     auto& access = *info->linearLock;
+     std::lock_guard<std::mutex> lease(access.mutex);
+-    if ((!access.requested && !warm) || access.retired) return false;
++    if ((!access.requested && !warm && !handoff) || access.retired) return false;
+     access.finishLocked();
+     access.producer = p;
+     access.replacing = false;
+@@ -2086,6 +2096,33 @@ bool VkEmulation::publishWindowProducer(uint32_t id, uint32_t width, uint32_t he
+     return true;
+ }
+ 
++// Only for an acquire and replacement release in one queue submission. The
++// recorded transfer reads this exact allocation. Retire it before submitting
++// any writes and hide the stale canonical image until publication completes.
++bool VkEmulation::reacquireStagedProducer(uint32_t id, uint32_t width, uint32_t height,
++                                          VkDevice device, VkImage linear, VkImage optimal,
++                                          VkDeviceMemory memory, void* pixels, size_t pitch) {
++    if (!ahbLeaseEnabled() || !device || !memory || !linear || !pixels) return false;
++    std::lock_guard<std::mutex> lock(mMutex);
++    auto* info = gfxstream::base::find(mColorBuffers, id);
++    if (!info || !info->linearLock || info->width != width || info->height != height ||
++        info->currentLayout != VK_IMAGE_LAYOUT_GENERAL ||
++        info->currentQueueFamilyIndex != mQueueFamilyIndex) return false;
++    auto& access = *info->linearLock;
++    std::lock_guard<std::mutex> lease(access.mutex);
++    auto& p = access.producer;
++    if (access.retired || access.replacing || !p.image || p.device != device ||
++        p.memory != memory || p.pixels != pixels || p.pitch != pitch ||
++        p.layout != VK_IMAGE_LAYOUT_GENERAL ||
++        (p.tiling == VK_IMAGE_TILING_LINEAR ? p.image != linear : p.image != optimal))
++        return false;
++    access.finishLocked();
++    if (!p.ensurePixels(access.row, access.height)) return false;
++    access.detachLocked(false);
++    access.replacing = true;
++    return true;
++}
++
+ void VkEmulation::retireWindowProducer(VkDevice device, VkImage image, VkDeviceMemory memory,
+                                         bool overwrite, uint32_t colorBuffer) {
+     if (!producerWindowsEnabled()) return;
+--- a/host/vulkan/vk_common_operations.h
++++ b/host/vulkan/vk_common_operations.h
+@@ -247,9 +247,13 @@ class VkEmulation {
+                                   uint32_t width, uint32_t height);
+     void removePresentWindow(FBNativeWindowType window);
+     static bool producerWindowsEnabled();
++    static bool ahbLeaseEnabled();
+     bool windowProducerRequested(uint32_t id);
+     bool publishWindowProducer(uint32_t id, uint32_t width, uint32_t height,
+-                               const WindowProducer& producer);
++                               const WindowProducer& producer, bool intermediate = false);
++    bool reacquireStagedProducer(uint32_t id, uint32_t width, uint32_t height,
++                                 VkDevice device, VkImage linear, VkImage optimal,
++                                 VkDeviceMemory memory, void* pixels, size_t pitch);
+     void retireWindowProducer(VkDevice device, VkImage image, VkDeviceMemory memory,
+                               bool overwrite = false, uint32_t colorBuffer = 0);
+     void retireWindowDevice(VkDevice device);
+--- a/host/vulkan/vk_decoder_global_state.cpp
++++ b/host/vulkan/vk_decoder_global_state.cpp
+@@ -9074,7 +9074,8 @@ class VkDecoderGlobalState::Impl {
+ 
+ #ifdef _WIN32
+     bool syncStagedColorBuffer(VkDevice device, VkImage image, bool upload,
+-                               VkQueue releasedOn = VK_NULL_HANDLE, bool deferred = false) {
++                               VkQueue releasedOn = VK_NULL_HANDLE, bool deferred = false,
++                               bool replaces = false) {
+         HandleType handle;
+         VkExtent3D extent;
+         {
+@@ -9089,6 +9090,29 @@ class VkDecoderGlobalState::Impl {
+             auto* memory = shadow ? gfxstream::base::find(mMemoryInfo, shadow->linearImageMemory) : nullptr;
+             if (!memory || !memory->ptr || !shadow->stagingRowPitch) return false;
+             auto* pixels = static_cast<uint8_t*>(memory->ptr) + shadow->stagingOffset;
++            // Only borrow coherent staging memory owned by the renderer.
++            // Guest-mapped blobs and direct mappings retain the old copy path.
++            const bool lease = VkEmulation::ahbLeaseEnabled() && memory->stagedColorBuffer &&
++                memory->needUnmap && memory->stagingCoherent && !memory->stagingAddress &&
++                !memory->virtioGpuMapped && !memory->directMapped &&
++                memory->boundColorBuffer == info->boundColorBuffer;
++            static const bool traceLease = gfxstream::base::getEnvironmentVariable(
++                "GFXSTREAM_GUNYAH_TRACE_MEMORY") == "1";
++            static thread_local uint64_t borrows = 0, reacquires = 0, uploads = 0, downloads = 0;
++            if (traceLease && VkEmulation::ahbLeaseEnabled()) {
++                if (upload) ++uploads;
++                else ++downloads;
++                if (((uploads + downloads) & 255) == 1)
++                    GFXSTREAM_INFO("WSA AHB lease device=%p uploads=%llu downloads=%llu borrows=%llu reacquires=%llu",
++                        device, (unsigned long long)uploads, (unsigned long long)downloads,
++                        (unsigned long long)borrows, (unsigned long long)reacquires);
++            }
++            if (lease && upload && replaces && m_vkEmulation->reacquireStagedProducer(
++                    handle, extent.width, extent.height, device, shadow->linearImage,
++                    shadow->optimalImage, shadow->linearImageMemory, pixels, shadow->stagingRowPitch)) {
++                if (traceLease) ++reacquires;
++                return true;
++            }
+             if (upload && shadow->ahbReadback) {
+                 // Reacquiring an image can mutate it even in a submit with no
+                 // release. End the lease before recording any new GPU writes.
+@@ -9121,7 +9145,9 @@ class VkDecoderGlobalState::Impl {
+                     p.physical = d->physicalDevice;
+                     p.family = q->queueFamilyIndex;
+                     p.queueMutex = q->queueMutex;
+-                    if (m_vkEmulation->publishWindowProducer(handle, extent.width, extent.height, p)) {
++                    if (m_vkEmulation->publishWindowProducer(handle, extent.width, extent.height, p,
++                                                             lease && !deferred)) {
++                        if (traceLease && lease && !deferred) ++borrows;
+                         if (deferred) d->stagedPool.noteWindow(extent.width, extent.height);
+                         return true;
+                     }
+@@ -11529,7 +11555,8 @@ class VkDecoderGlobalState::Impl {
+         if (!canDispatch && (!stagedColorBufferUploads.empty() || !stagedColorBufferDownloads.empty()))
+             return VK_ERROR_FEATURE_NOT_PRESENT;
+         for (const VkImage image : stagedColorBufferUploads) {
+-            if (!syncStagedColorBuffer(device, image, true)) {
++            if (!syncStagedColorBuffer(device, image, true, VK_NULL_HANDLE, false,
++                                       stagedColorBufferDownloads.count(image) != 0)) {
+                 GFXSTREAM_ERROR("Failed to upload staged AHardwareBuffer for image %p.", image);
+                 return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+             }

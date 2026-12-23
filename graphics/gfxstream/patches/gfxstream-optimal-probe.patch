@@ -1,0 +1,172 @@
+--- a/host/vulkan/vk_common_operations.cpp
++++ b/host/vulkan/vk_common_operations.cpp
+@@ -2013,10 +2013,20 @@
+ // The real ICD, queue, linear image and swapchain are used. No Android VM is required.
+ namespace {
+ struct ProducerTest {
++    bool lazy = gfxstream::base::getEnvironmentVariable("WSA_TEST_LAZY") == "1";
++    PFN_vkCopyImageToMemoryEXT readback = nullptr;
++    static inline PFN_vkCopyImageToMemoryEXT driverRead = nullptr;
++    static inline std::atomic<uint64_t> reads{0};
++    static VKAPI_ATTR VkResult VKAPI_CALL countedRead(VkDevice d, const VkCopyImageToMemoryInfoEXT* ci) {
++        ++reads;
++        return driverRead(d, ci);
++    }
++    StagedImagePool staged;
+     struct Source {
+         WindowProducer p;
+         VkImage linear = VK_NULL_HANDLE;
+         VkDeviceMemory optimalMemory = VK_NULL_HANDLE;
++        StagedImagePool::Block linearBlock{}, optimalBlock{};
+         uint32_t w = 0, h = 0, ticks = 0;
+     };
+     std::unordered_map<uint32_t, Source> images;
+@@ -2036,7 +2046,7 @@
+     void init(VkEmulation& emu) {
+         const char* extensions[] = {VK_KHR_SURFACE_EXTENSION_NAME, VK_KHR_WIN32_SURFACE_EXTENSION_NAME};
+         const VkApplicationInfo app = {.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO,
+-                                       .pApplicationName = "WSA display probe", .apiVersion = VK_API_VERSION_1_1};
++                                       .pApplicationName = "WSA display probe", .apiVersion = VK_API_VERSION_1_3};
+         VkInstanceCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,
+                                    .pApplicationInfo = &app, .enabledExtensionCount = 2,
+                                    .ppEnabledExtensionNames = extensions};
+@@ -2059,11 +2069,21 @@
+         const float priority = 1.0f;
+         VkDeviceQueueCreateInfo qci = {.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
+                                        .queueFamilyIndex = family, .queueCount = 1, .pQueuePriorities = &priority};
+-        const char* swap = VK_KHR_SWAPCHAIN_EXTENSION_NAME;
++        const char* extensionsForDevice[] = {VK_KHR_SWAPCHAIN_EXTENSION_NAME, VK_EXT_HOST_IMAGE_COPY_EXTENSION_NAME};
++        VkPhysicalDeviceHostImageCopyFeaturesEXT hostCopy = {
++            .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_HOST_IMAGE_COPY_FEATURES_EXT, .hostImageCopy = VK_TRUE};
+         VkDeviceCreateInfo dc = {.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
++                                 .pNext = lazy ? &hostCopy : nullptr,
+                                  .queueCreateInfoCount = 1, .pQueueCreateInfos = &qci,
+-                                 .enabledExtensionCount = 1, .ppEnabledExtensionNames = &swap};
++                                 .enabledExtensionCount = lazy ? 2u : 1u, .ppEnabledExtensionNames = extensionsForDevice};
+         VK_CHECK(vk.vkCreateDevice(physical, &dc, nullptr, &device));
++        if (lazy) {
++            readback = reinterpret_cast<PFN_vkCopyImageToMemoryEXT>(
++                vk.vkGetDeviceProcAddr(device, "vkCopyImageToMemoryEXT"));
++            if (!readback) GFXSTREAM_FATAL("No host copy for WSA test");
++            driverRead = readback;
++            readback = countedRead;
++        }
+         vk.vkGetDeviceQueue(device, family, 0, &queue);
+         VkCommandPoolCreateInfo pc = {.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
+                                      .flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT,
+@@ -2110,7 +2130,15 @@
+         if (ix == mem.memoryTypeCount) GFXSTREAM_FATAL("WSA no suitable memory");
+         VkMemoryAllocateInfo alloc = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+                                       .allocationSize = req.size, .memoryTypeIndex = ix};
+-        VK_CHECK(vk.vkAllocateMemory(device, &alloc, nullptr, &p.memory));
++        auto allocate = [&](bool optimal, StagedImagePool::Block* block, VkDeviceMemory* memory) {
++            if (lazy) *block = staged.take(alloc.allocationSize,alloc.memoryTypeIndex,optimal);
++            if (block->memory) *memory = block->memory;
++            else {
++                VK_CHECK(vk.vkAllocateMemory(device, &alloc, nullptr, memory));
++                *block = {*memory, alloc.allocationSize, alloc.memoryTypeIndex, optimal};
++            }
++        };
++        allocate(false,&src.linearBlock,&p.memory);
+         VK_CHECK(vk.vkBindImageMemory(device, p.image, p.memory, 0));
+         void* base = nullptr;
+         VK_CHECK(vk.vkMapMemory(device, p.memory, 0, VK_WHOLE_SIZE, 0, &base));
+@@ -2122,15 +2150,19 @@
+         src.linear = p.image;
+         if (gfxstream::base::getEnvironmentVariable("WSA_TEST_OPTIMAL") == "1") {
+             p.tiling = ci.tiling = VK_IMAGE_TILING_OPTIMAL;
+-            p.layout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
++            p.layout = lazy ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
+             ci.usage |= VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
++            if (lazy) {
++                p.lazyRead = readback;
++                ci.usage |= VK_IMAGE_USAGE_HOST_TRANSFER_BIT_EXT | VK_IMAGE_USAGE_SAMPLED_BIT;
++            }
+             VK_CHECK(vk.vkCreateImage(device, &ci, nullptr, &p.image));
+             vk.vkGetImageMemoryRequirements(device, p.image, &req);
+             for (ix = 0; ix < mem.memoryTypeCount; ++ix)
+                 if (req.memoryTypeBits & (1u << ix)) break;
+             alloc.allocationSize = req.size;
+             alloc.memoryTypeIndex = ix;
+-            VK_CHECK(vk.vkAllocateMemory(device, &alloc, nullptr, &src.optimalMemory));
++            allocate(true,&src.optimalBlock,&src.optimalMemory);
+             VK_CHECK(vk.vkBindImageMemory(device, p.image, src.optimalMemory, 0));
+         }
+     }
+@@ -2145,14 +2177,21 @@
+             auto& p = src.p;
+             if (src.optimalMemory) {
+                 vk.vkDestroyImage(device, p.image, nullptr);
+-                vk.vkFreeMemory(device, src.optimalMemory, nullptr);
++                if (lazy) staged.put(device,vk.vkFreeMemory,src.optimalBlock);
++                else vk.vkFreeMemory(device, src.optimalMemory, nullptr);
+             }
+             vk.vkDestroyImage(device, src.linear, nullptr);
+             vk.vkUnmapMemory(device, p.memory);
+-            vk.vkFreeMemory(device, p.memory, nullptr);
++            if (lazy) staged.put(device,vk.vkFreeMemory,src.linearBlock);
++            else vk.vkFreeMemory(device, p.memory, nullptr);
+         }
+         images.clear();
++        if (lazy) GFXSTREAM_INFO("WSA probe AHB pool hits=%llu misses=%llu available=%llu",
++            (unsigned long long)staged.hits, (unsigned long long)staged.misses,
++            (unsigned long long)staged.idleBytes);
+         if (keepDevice) return;
++        GFXSTREAM_INFO("WSA probe deferred materializations=%llu", (unsigned long long)reads.load());
++        staged.clear(device,vk.vkFreeMemory);
+         vk.vkDestroyFence(device, fence, nullptr);
+         vk.vkDestroyCommandPool(device, pool, nullptr);
+         vk.vkDestroyDevice(device, nullptr);
+@@ -2188,7 +2227,14 @@
+         const uint32_t red = 40 + ((src.ticks * 2 + (id & 1)) & 31);
+         VkClearColorValue color = {{float(red)/255.0f,68.0f/255,92.0f/255,1.0f}};
+         vk.vkCmdClearColorImage(cmd,p.image,b.newLayout,&color,1,&b.subresourceRange);
+-        if (src.optimalMemory) {
++        if (src.optimalMemory && lazy) {
++            VkImageMemoryBarrier dst = b;
++            dst.image = src.linear;
++            dst.dstAccessMask = VK_ACCESS_HOST_WRITE_BIT;
++            dst.newLayout = VK_IMAGE_LAYOUT_GENERAL;
++            vk.vkCmdPipelineBarrier(cmd,VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,VK_PIPELINE_STAGE_HOST_BIT,
++                                    0,0,nullptr,0,nullptr,1,&dst);
++        } else if (src.optimalMemory) {
+             VkImageMemoryBarrier barriers[] = {b,b};
+             barriers[0].oldLayout = b.newLayout;
+             barriers[0].newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+@@ -2220,9 +2266,15 @@
+         VK_CHECK(vk.vkResetFences(device,1,&fence));
+         VK_CHECK(vk.vkQueueSubmit(queue,1,&si,fence));
+         VK_CHECK(vk.vkWaitForFences(device,1,&fence,VK_TRUE,5000000000ULL));
++        const auto readsBefore = reads.load();
+         const bool direct = emu.publishWindowProducer(id,w,h,p);
+-        if (direct) ++posted;
++        if (direct) {
++            if (lazy) staged.noteWindow(w,h);
++            ++posted;
++        }
+         else {
++            auto fallback = p;
++            if (!fallback.ensurePixels(size_t(w)*4,h)) GFXSTREAM_FATAL("WSA failed to read first frame");
+             if (!emu.syncLinearColorBuffer(id,w,h,p.pixels,p.pitch,true)) GFXSTREAM_FATAL("WSA test copy failed");
+             ++copied;
+         }
+@@ -2233,6 +2285,8 @@
+                 if (emu.publishWindowProducer(id,w,h,invalid) || emu.publishWindowProducer(id,w+1,h,p))
+                     GFXSTREAM_FATAL("WSA accepted an invalid producer");
+             }
++            if (direct && lazy && reads.load() != readsBefore)
++                GFXSTREAM_FATAL("Unexpected early copy into mapped staging.");
+             if (direct && !emu.syncLinearColorBuffer(id,w,h,p.pixels,p.pitch,false))
+                 GFXSTREAM_FATAL("WSA same-image reacquire failed");
+             const size_t pitch = w * 4 + 12;
+@@ -2249,7 +2303,9 @@
+                 }
+                 std::fill(read.begin(),read.end(),0x55);
+             }
+-            GFXSTREAM_INFO("WSA probe RGBA, padded rows and retirement verified id=%u %ux%u",id,w,h);
++            if (direct && lazy && reads.load() != readsBefore + 1)
++                GFXSTREAM_FATAL("Expected exactly one materialization across all test reads");
++            GFXSTREAM_INFO("WSA probe RGBA, padded rows and retirement verified id=%u %ux%u lazy=%d",id,w,h,lazy);
+             if (direct && !emu.publishWindowProducer(id,w,h,p)) GFXSTREAM_FATAL("WSA republish failed");
+         }
+     }

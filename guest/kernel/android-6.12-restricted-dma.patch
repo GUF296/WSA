@@ -1,0 +1,22 @@
+diff --git a/kernel/dma/swiotlb.c b/kernel/dma/swiotlb.c
+--- a/kernel/dma/swiotlb.c
++++ b/kernel/dma/swiotlb.c
+@@ -1817,7 +1817,8 @@ static int rmem_swiotlb_device_init(struct reserved_mem *rmem,
+ 			return -ENOMEM;
+ 		pool = &mem->defpool;
+
+-		pool->slots = kcalloc(nslabs, sizeof(*pool->slots), GFP_KERNEL);
++		/* The CPU-only slot table may exceed KMALLOC_MAX_SIZE. */
++		pool->slots = kvcalloc(nslabs, sizeof(*pool->slots), GFP_KERNEL);
+ 		if (!pool->slots) {
+ 			kfree(mem);
+ 			return -ENOMEM;
+@@ -1826,7 +1827,7 @@ static int rmem_swiotlb_device_init(struct reserved_mem *rmem,
+ 		pool->areas = kcalloc(nareas, sizeof(*pool->areas),
+ 				GFP_KERNEL);
+ 		if (!pool->areas) {
+-			kfree(pool->slots);
++			kvfree(pool->slots);
+ 			kfree(mem);
+ 			return -ENOMEM;
+ 		}

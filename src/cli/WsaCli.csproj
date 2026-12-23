@@ -1,0 +1,10 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <Import Project="../shared/Desktop.props"/>
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="../client/WsaClient.cs" Link="WsaClient.cs"/>
+    <Compile Include="../client/GuestBuild.cs" Link="GuestBuild.cs"/>
+  </ItemGroup>
+</Project>
