@@ -81,7 +81,10 @@ jobs:
         run: |
           python -m compileall -q guest/boot tests tools/diagnostics src/driver
           if ($LASTEXITCODE) { throw 'Python source validation failed' }
-          & out/runtime/WsaGunyahHost.exe --help
+          # The published host is ARM64 and cannot execute on GitHub's x64
+          # Windows runner. Run the managed entry point with the runner's
+          # installed .NET host for the argument and assembly smoke test.
+          dotnet out/runtime/WsaGunyahHost.dll --help
           if ($LASTEXITCODE) { throw 'Host startup check failed' }
           if (!(Test-Path -LiteralPath out/runtime/WsaClient.exe)) { throw 'Client was not produced' }
           if (!(Test-Path -LiteralPath out/runtime/WsaDirectWindow.exe)) { throw 'Window was not produced' }
