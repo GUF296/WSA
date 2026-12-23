@@ -2,6 +2,7 @@
 using System;
 using System.Numerics;
 using System.Runtime.InteropServices;
+using System.Reflection;
 using System.Threading;
 using System.Windows;
 using System.Windows.Controls;
@@ -15,7 +16,6 @@ using Windows.UI.Composition;
 using Windows.UI.Composition.Desktop;
 using Windows.UI.ViewManagement;
 using WpfColor = System.Windows.Media.Color;
-using WinColor = Windows.UI.Color;
 
 // WsaClient 2407's app loading window is distinct from the package activation bitmap.
 internal sealed class WsaLoadingWindow : IDisposable
@@ -40,7 +40,8 @@ internal sealed class WsaLoadingWindow : IDisposable
     readonly Canvas surface;
     readonly Image logo;
     readonly TextBlock status;
-    readonly WinColor accent;
+    readonly object accent;
+    readonly object foregroundColor;
     readonly string key;
     readonly int dark;
     IntPtr controller, hwnd;
@@ -50,9 +51,15 @@ internal sealed class WsaLoadingWindow : IDisposable
     uint layoutDpi;
     double lastWidth, lastHeight;
 
-    static SolidColorBrush Brush(WinColor c)
+    static byte ColorByte(object color, string name)
     {
-        return new SolidColorBrush(WpfColor.FromArgb(c.A,c.R,c.G,c.B));
+        return Convert.ToByte(color.GetType().GetProperty(name, BindingFlags.Instance | BindingFlags.Public).GetValue(color, null));
+    }
+
+    static SolidColorBrush Brush(object color)
+    {
+        return new SolidColorBrush(WpfColor.FromArgb(ColorByte(color,"A"),ColorByte(color,"R"),
+            ColorByte(color,"G"),ColorByte(color,"B")));
     }
 
     [DllImport("kernel32.dll", CharSet=CharSet.Unicode, ExactSpelling=true)]
@@ -80,8 +87,9 @@ internal sealed class WsaLoadingWindow : IDisposable
         var settings = new UISettings();
         var background = settings.GetColorValue(UIColorType.Background);
         var foreground = settings.GetColorValue(UIColorType.Foreground);
+        foregroundColor = foreground;
         accent = settings.GetColorValue(UIColorType.Accent);
-        dark = background.R < foreground.R ? 1 : 0;
+        dark = ColorByte(background,"R") < ColorByte(foreground,"R") ? 1 : 0;
         surface = new Canvas { Background = Brush(background), Width=604, Height=310, ClipToBounds=true };
         window = new Window {
             Title = String.IsNullOrEmpty(appName)
@@ -181,13 +189,21 @@ internal sealed class WsaLoadingWindow : IDisposable
         DrawFallback(left,y,sx,sy);
     }
 
-    ShapeVisual Pill(float width, float height, WinColor color)
+    CompositionColorBrush CompositionBrush(object color)
+    {
+        var method = compositor.GetType().GetMethod("CreateColorBrush", BindingFlags.Instance | BindingFlags.Public,
+            null, new[] { color.GetType() }, null);
+        if (method == null) throw new MissingMethodException("CreateColorBrush");
+        return (CompositionColorBrush)method.Invoke(compositor, new[] { color });
+    }
+
+    ShapeVisual Pill(float width, float height, object color)
     {
         var geometry = compositor.CreateRoundedRectangleGeometry();
         geometry.Size = new Vector2(width,height);
         geometry.CornerRadius = new Vector2(height/2);
         var shape = compositor.CreateSpriteShape(geometry);
-        shape.FillBrush = compositor.CreateColorBrush(color);
+        shape.FillBrush = CompositionBrush(color);
         var visual = compositor.CreateShapeVisual();
         visual.Size = geometry.Size;
         visual.Shapes.Add(shape);
@@ -201,7 +217,7 @@ internal sealed class WsaLoadingWindow : IDisposable
         root.Offset = new Vector3(x,y,0);
         root.Size = new Vector2(146*sx,3*sy);
         root.Clip = compositor.CreateInsetClip();
-        root.Children.InsertAtBottom(Pill(146*sx,3*sy,Windows.UI.Colors.LightGray));
+        root.Children.InsertAtBottom(Pill(146*sx,3*sy,foregroundColor));
         var band = Pill(50*sx,3*sy,accent);
         root.Children.InsertAtTop(band);
         var motion = compositor.CreateVector3KeyFrameAnimation();
