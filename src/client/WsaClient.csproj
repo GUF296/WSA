@@ -10,20 +10,20 @@
     <Reference Include="System.Numerics.Vectors"/>
     <Reference Include="System.Runtime"/>
     <Reference Include="System.Runtime.WindowsRuntime"/>
-    <Reference Include="Windows.UI">
-      <HintPath>$(WinMetadata)\Windows.UI.winmd</HintPath>
+    <Reference Include="$(WinMetadata)\Windows.UI.winmd">
+      <IsWinMDFile>true</IsWinMDFile>
       <Private>false</Private>
     </Reference>
-    <Reference Include="Windows.System">
-      <HintPath>$(WinMetadata)\Windows.System.winmd</HintPath>
+    <Reference Include="$(WinMetadata)\Windows.System.winmd">
+      <IsWinMDFile>true</IsWinMDFile>
       <Private>false</Private>
     </Reference>
-    <Reference Include="Windows.Foundation">
-      <HintPath>$(WinMetadata)\Windows.Foundation.winmd</HintPath>
+    <Reference Include="$(WinMetadata)\Windows.Foundation.winmd">
+      <IsWinMDFile>true</IsWinMDFile>
       <Private>false</Private>
     </Reference>
-    <Reference Include="Windows.ApplicationModel">
-      <HintPath>$(WinMetadata)\Windows.ApplicationModel.winmd</HintPath>
+    <Reference Include="$(WinMetadata)\Windows.ApplicationModel.winmd">
+      <IsWinMDFile>true</IsWinMDFile>
       <Private>false</Private>
     </Reference>
   </ItemGroup>
