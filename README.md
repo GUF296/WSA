@@ -1,6 +1,6 @@
-# Windows Subsystem for Android on Gunyah
+# Windows Subsystem for Android
 
-This repository contains the Windows-side WSA implementation for the Xiaomi Pad 8 Pro test branch. It is separate from the Project Mu firmware repository.
+This repository contains the Windows-side WSA implementation for the Xiaomi Pad 8 Pro test branch, backed by Gunyah. It is separate from the Project Mu firmware repository.
 
 The source tree is organized around the WSA runtime.
 

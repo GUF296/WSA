@@ -207,7 +207,7 @@ try {
   <Identity Name="$identity" Publisher="$publisher" Version="$Version" ProcessorArchitecture="arm64"/>
   <Properties>
     <DisplayName>ms-resource:WsaPackageDisplayName</DisplayName>
-    <PublisherDisplayName>Gunyah WSA local test</PublisherDisplayName>
+    <PublisherDisplayName>Windows Subsystem for Android</PublisherDisplayName>
     <Logo>Images\StoreLogo.png</Logo>
   </Properties>
   <Resources>
