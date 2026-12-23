@@ -155,6 +155,11 @@ jobs:
           if (!(Test-Path -LiteralPath README.md) -or !(Test-Path -LiteralPath packaging/Build-WSASettingsPackage.ps1)) { throw 'WSA project layout is incomplete' }
           Get-ChildItem src,guest,graphics,packaging,tests | Select-Object FullName | Out-Host
 
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
       - name: Compile Android virtual-display helper
         run: |
           $ErrorActionPreference = 'Stop'
@@ -164,10 +169,12 @@ jobs:
           if ($LASTEXITCODE -or (Get-FileHash $android).Hash -ne '60f983b8bf180fa0790596c22a130c79ecf18b6d991b719de23100d4d6ff61a1') { throw 'Android API jar digest mismatch' }
           curl.exe -fsSL --retry 3 -o $r8 'https://dl.google.com/dl/android/maven2/com/android/tools/r8/8.9.35/r8-8.9.35.jar'
           if ($LASTEXITCODE -or (Get-FileHash $r8).Hash -ne '204b2fc2b0f4e888dc0ef748b58090def1bf4185068d36abbb94841dbc7107a8') { throw 'R8 digest mismatch' }
+          & "$env:JAVA_HOME_21_X64\bin\java.exe" -version
+          if ($LASTEXITCODE) { throw 'Java 21 is required for the Android API jar' }
           New-Item -ItemType Directory -Path out/android/classes -Force | Out-Null
-          javac.exe --release 11 -cp $android -d out/android/classes guest/android/WsaDirectDisplay.java
+          & "$env:JAVA_HOME_21_X64\bin\javac.exe" --release 11 -cp $android -d out/android/classes guest/android/WsaDirectDisplay.java
           if ($LASTEXITCODE) { throw 'Android Java helper compilation failed' }
-          java.exe -cp $r8 com.android.tools.r8.D8 --lib $android --min-api 34 --output out/android out/android/classes/WsaDirectDisplay.class
+          & "$env:JAVA_HOME_21_X64\bin\java.exe" -cp $r8 com.android.tools.r8.D8 --lib $android --min-api 34 --output out/android out/android/classes/WsaDirectDisplay.class
           if ($LASTEXITCODE -or !(Test-Path -LiteralPath out/android/classes.dex)) { throw 'Android DEX conversion failed' }
 
       - name: Upload source validation artifact
