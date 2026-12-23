@@ -7,8 +7,9 @@ param(
     [string] $OriginalPackageFile,
     [switch] $IncludeSettingsBroker,
     [string] $CompiledRuntime,
+    [Parameter(Mandatory)]
     [ValidatePattern('^[0-9a-fA-F]{40}$')]
-    [string] $SigningThumbprint = '21825779F2BBA5E670C1F13D4778A43926D34405',
+    [string] $SigningThumbprint,
     [string] $LlvmBin = 'C:\Program Files\LLVM\bin',
     [string] $NativeKit = (Join-Path $env:TEMP 'PianoWdkCheck\c\Include\10.0.26100.0'),
     [string] $NativeMsvc = (Join-Path $env:LOCALAPPDATA 'PianoGpuVerification\native-kit\msvc\VC\Tools\MSVC\14.44.35207')

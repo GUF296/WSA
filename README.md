@@ -30,6 +30,7 @@ WsaGunyahHost.exe --profile-dir .\Profiles-Display --cores 2 --memory-mib 4096 `
 ## Current boundary
 
 This is a WSA backend and packaging source tree. The original Microsoft SettingsApp is not redistributed here. `Build-WSASettingsPackage.ps1` accepts a local original package and a locally built runtime, then preserves the original SettingsApp while replacing the client backend. A package must be signed with a certificate owned by the operator before Windows will install it.
+The packaging command requires `-SigningThumbprint` explicitly, so a local test certificate is never selected by default.
 
 The current Qualcomm Windows Vulkan ICD reports no supported external-memory handle for the guest allocation. The renderer therefore uses the tested shared ring and staged ColorBuffer path. The zero-copy status and probe output are kept under `docs/reference`.
 
