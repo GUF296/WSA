@@ -1,8 +1,10 @@
 using System;
+using System.Diagnostics;
 using System.Globalization;
 using System.IO;
 using System.Reflection;
 using System.Text;
+using System.Threading;
 
 internal static class Program
 {
@@ -18,6 +20,7 @@ internal static class Program
         internal bool DisplayDma;
         internal bool DiskReadOnly;
         internal bool SelfTest;
+        internal int AdbPort;
 
         internal static Options Parse(string[] args)
         {
@@ -37,6 +40,7 @@ internal static class Program
                     case "--display-dma": result.DisplayDma = true; break;
                     case "--readonly": result.DiskReadOnly = true; break;
                     case "--self-test": result.SelfTest = true; break;
+                    case "--adb-port": result.AdbPort = Int32.Parse(Next(args, ref i, arg), CultureInfo.InvariantCulture); break;
                     default: throw new ArgumentException("Unknown option " + arg + "\n\n" + Usage());
                 }
             }
@@ -52,7 +56,7 @@ internal static class Program
 
         internal static string Usage()
         {
-            return "WsaGunyahHost [--packet <.pgv> | --profile-dir <dir>] [--cores <n>] [--memory-mib <MiB>] [--display-dma] [--disk <.raw>] [--renderer <gfxstream_backend.dll>] [--readonly] [--device <name>]\n" +
+            return "WsaGunyahHost [--packet <.pgv> | --profile-dir <dir>] [--cores <n>] [--memory-mib <MiB>] [--display-dma] [--disk <.raw>] [--renderer <gfxstream_backend.dll>] [--readonly] [--device <name>] [--adb-port <port>]\n" +
                    "WsaGunyahHost --self-test --renderer <gfxstream_backend.dll>\n" +
                    "WsaGunyahHost --help";
         }
@@ -82,6 +86,9 @@ internal static class Program
                 File.WriteAllBytes(options.Packet, Wsa.Host.BootProfile.Load(options.ProfileDirectory,
                                     options.Cores, options.MemoryMiB, options.DisplayDma));
             }
+            if (options.AdbPort != 0 && (options.AdbPort < 1024 || options.AdbPort > 65535))
+                throw new ArgumentOutOfRangeException("--adb-port");
+            Process adbBridge = StartAdbBridge(options);
             byte[] packet = File.ReadAllBytes(options.Packet);
             byte[] result;
             if (string.IsNullOrEmpty(options.Renderer))
@@ -96,13 +103,40 @@ internal static class Program
                 result = PianoGunyahClient.RunGpuGuest(options.Device, packet, options.Disk,
                                                        options.DiskReadOnly, worker, options.Renderer);
             }
-            return PrintResult(result);
+            int exitCode = PrintResult(result);
+            if (adbBridge != null) adbBridge.Dispose();
+            return exitCode;
         }
         catch (Exception error)
         {
             Console.Error.WriteLine(error);
             return 1;
         }
+    }
+
+    private static Process StartAdbBridge(Options options)
+    {
+        if (options.AdbPort == 0) return null;
+        string bridge = Path.Combine(AppContext.BaseDirectory, "WsaAdbBridge.exe");
+        if (!File.Exists(bridge))
+            throw new FileNotFoundException("WsaAdbBridge.exe is required when --adb-port is used.", bridge);
+        bool gpu = !String.IsNullOrEmpty(options.Renderer) ||
+                   options.Device.IndexOf("Gpu", StringComparison.OrdinalIgnoreCase) >= 0;
+        string arguments = options.AdbPort.ToString(CultureInfo.InvariantCulture) + " " +
+                           Environment.ProcessId.ToString(CultureInfo.InvariantCulture) +
+                           (gpu ? " --gpu-probe" : String.Empty);
+        var start = new ProcessStartInfo(bridge, arguments) {
+            UseShellExecute = false,
+            CreateNoWindow = true,
+            WorkingDirectory = AppContext.BaseDirectory
+        };
+        Process child = Process.Start(start);
+        // AddressAlreadyInUse is reported as exit code 3. The caller may be
+        // reusing a bridge that was started by an older host instance.
+        Thread.Sleep(100);
+        if (child != null && child.HasExited && child.ExitCode != 3)
+            throw new InvalidOperationException("WsaAdbBridge failed to listen (exit " + child.ExitCode + ").");
+        return child;
     }
 
     private static int PrintResult(byte[] result)

@@ -59,6 +59,32 @@ internal static class WsaClient
     }
     static string Shell(string cmd) { return Run("shell -T " + Quote(cmd), 6000); }
 
+    static string AdbCommand(string arguments, int timeout)
+    {
+        if (!File.Exists(Adb)) return String.Empty;
+        var start = new ProcessStartInfo(Adb, arguments) {
+            UseShellExecute=false, CreateNoWindow=true, WorkingDirectory=Root,
+            RedirectStandardError=true, RedirectStandardOutput=true,
+            StandardOutputEncoding=Encoding.UTF8, StandardErrorEncoding=Encoding.UTF8
+        };
+        using (var p = Process.Start(start)) {
+            string output = p.StandardOutput.ReadToEnd();
+            string error = p.StandardError.ReadToEnd();
+            if (!p.WaitForExit(timeout)) {
+                try { p.Kill(); } catch (InvalidOperationException) {}
+                return String.Empty;
+            }
+            return output.Replace("\r", "") + error.Replace("\r", "");
+        }
+    }
+
+    static void ConnectCandidate(string candidate)
+    {
+        // Connecting is idempotent and also clears an ADB server's stale
+        // endpoint cache after a guest has been restarted.
+        AdbCommand("-P 15037 connect " + candidate, 5000);
+    }
+
     // One round trip for readiness, component resolution, third-party membership and cache.
     static string Query(string suffix)
     {
@@ -79,6 +105,7 @@ internal static class WsaClient
         foreach (string candidate in candidates) {
             try {
                 serial = candidate;
+                ConnectCandidate(candidate);
                 string result = Shell(cmd);
                 if (!result.StartsWith("boot=1\n",StringComparison.Ordinal))
                     throw new InvalidOperationException("Android is still starting.");
@@ -149,15 +176,43 @@ internal static class WsaClient
         }
     }
 
+    static string ResolveDisk(string runtime)
+    {
+        string raw = Path.Combine(runtime, "Android.raw");
+        if (File.Exists(raw)) return raw;
+        string[] pointers = {
+            Path.Combine(runtime, "WSA.vulkan.disk"),
+            Path.Combine(Directory.GetParent(runtime).FullName, "WSA.vulkan.disk")
+        };
+        foreach (string pointer in pointers) {
+            try {
+                if (!File.Exists(pointer)) continue;
+                string value = File.ReadAllText(pointer).Trim();
+                if (value.Length == 0) continue;
+                string candidate = Path.IsPathRooted(value)
+                    ? value
+                    : Path.GetFullPath(Path.Combine(Path.GetDirectoryName(pointer), value));
+                if (File.Exists(candidate)) return candidate;
+            } catch (IOException) {}
+              catch (UnauthorizedAccessException) {}
+              catch (ArgumentException) {}
+        }
+        return null;
+    }
+
     static Process StartBackend(string runtime,string requestId)
     {
         string host = Path.Combine(runtime, "WsaGunyahHost.exe");
-        string profiles = Path.Combine(runtime, "Profiles-Display");
-        if (!Directory.Exists(profiles)) profiles = Path.Combine(runtime, "Profiles");
+        string displayProfiles = Path.Combine(runtime, "Profiles-Display");
+        string profiles = Path.Combine(runtime, "Profiles");
         string renderer = Path.Combine(runtime, "Renderer", "gfxstream_backend.dll");
-        string disk = Path.Combine(runtime, "Android.raw");
-        if (File.Exists(host) && Directory.Exists(profiles) && File.Exists(renderer)) {
-            string args = "--profile-dir " + Quote(profiles) + " --cores 2 --memory-mib 4096 --display-dma" +
+        string disk = ResolveDisk(runtime);
+        if (File.Exists(host) && (Directory.Exists(displayProfiles) || Directory.Exists(profiles)) && File.Exists(renderer)) {
+            // BootProfile.Load receives the runtime root and appends the
+            // display/profile subdirectory itself. Passing Profiles-Display
+            // here made every cold start fail before the ADB bridge existed.
+            string args = "--profile-dir " + Quote(runtime) + " --cores 2 --memory-mib 4096 --display-dma" +
+                          " --adb-port 15555" +
                           " --renderer " + Quote(renderer);
             if (File.Exists(disk)) args += " --disk " + Quote(disk);
             return Process.Start(new ProcessStartInfo(host, args) {
@@ -195,13 +250,41 @@ internal static class WsaClient
 
     static bool BridgeActive()
     {
-        bool active=false;
+        string output = AdbCommand("-P 15037 devices", 5000);
+        foreach (string line in output.Split('\n')) {
+            string[] fields = line.Trim().Split('\t');
+            if (fields.Length >= 2 && fields[1] == "device" &&
+                (fields[0] == "127.0.0.1:15555" || fields[0] == "127.0.0.1:58526"))
+                return true;
+        }
+        return false;
+    }
+
+    static bool HostActive()
+    {
+        int session = Process.GetCurrentProcess().SessionId;
+        foreach (var process in Process.GetProcessesByName("WsaGunyahHost"))
+            using (process) {
+                try {
+                    if (process.SessionId == session && !process.HasExited) return true;
+                } catch (InvalidOperationException) {}
+            }
+        return false;
+    }
+
+    static void StopOfflineBridges()
+    {
+        if (BridgeActive() || HostActive()) return;
+        int session = Process.GetCurrentProcess().SessionId;
         foreach (var process in Process.GetProcessesByName("WsaAdbBridge"))
             using (process) {
-                try { active |= process.SessionId==Process.GetCurrentProcess().SessionId && !process.HasExited; }
-                catch (InvalidOperationException) {}
+                try {
+                    if (process.SessionId != session || process.HasExited) continue;
+                    process.Kill();
+                    process.WaitForExit(1500);
+                } catch (InvalidOperationException) {}
+                  catch (System.ComponentModel.Win32Exception) {}
             }
-        return active;
     }
 
     public sealed class GuestResult
@@ -274,7 +357,9 @@ internal static class WsaClient
                 string failed=Path.Combine(runtime,"AppRuns",id+".failed"), report=null;
                 DateTime since=DateTime.UtcNow;
                 cancel.ThrowIfCancellationRequested();
-                using (var launcher=BridgeActive() ? null : StartBackend(runtime,id)) {
+                bool backendActive = BridgeActive() || HostActive();
+                if (!backendActive) StopOfflineBridges();
+                using (var launcher=backendActive ? null : StartBackend(runtime,id)) {
                     while (deadline.ElapsedMilliseconds<180000) {
                         cancel.ThrowIfCancellationRequested();
                         string error=null;
@@ -286,9 +371,9 @@ internal static class WsaClient
                         } catch (IOException) { /* Retry while the host is flushing its report. */ }
                         if (!String.IsNullOrEmpty(error)) throw new InvalidOperationException(error);
                         if (GuestReady()) return;
-                        if (launcher!=null && launcher.HasExited && launcher.ExitCode!=0 && !BridgeActive())
+                        if (launcher!=null && launcher.HasExited && launcher.ExitCode!=0 && !BridgeActive() && !HostActive())
                             throw new InvalidOperationException("Android 启动程序已退出 ("+launcher.ExitCode+")。");
-                        if (launcher==null && !BridgeActive())
+                        if (launcher==null && !BridgeActive() && !HostActive())
                             throw new InvalidOperationException("Android 在启动完成前已停止。");
                         cancel.WaitHandle.WaitOne(300);
                     }
