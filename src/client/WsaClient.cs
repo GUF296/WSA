@@ -202,12 +202,18 @@ internal static class WsaClient
 
     static Process StartBackend(string runtime,string requestId)
     {
-        string host = Path.Combine(runtime, "WsaGunyahHost.exe");
-        string displayProfiles = Path.Combine(runtime, "Profiles-Display");
-        string profiles = Path.Combine(runtime, "Profiles");
-        string renderer = Path.Combine(runtime, "Renderer", "gfxstream_backend.dll");
+        string backendRoot = runtime;
+        string nestedRoot = Path.Combine(runtime, "Runtime-Vulkan");
+        if (!File.Exists(Path.Combine(backendRoot, "WsaGunyahHost.exe")) &&
+            File.Exists(Path.Combine(nestedRoot, "WsaGunyahHost.exe")))
+            backendRoot = nestedRoot;
+        string host = Path.Combine(backendRoot, "WsaGunyahHost.exe");
+        string displayProfiles = Path.Combine(backendRoot, "Profiles-Display");
+        string profiles = Path.Combine(backendRoot, "Profiles");
+        string renderer = Path.Combine(backendRoot, "Renderer", "gfxstream_backend.dll");
         string disk = ResolveDisk(runtime);
-        if (File.Exists(host) && (Directory.Exists(displayProfiles) || Directory.Exists(profiles)) && File.Exists(renderer)) {
+        if (File.Exists(host) && File.Exists(Path.Combine(backendRoot, "WsaAdbBridge.exe")) &&
+            (Directory.Exists(displayProfiles) || Directory.Exists(profiles)) && File.Exists(renderer)) {
             // BootProfile.Load receives the runtime root and appends the
             // display/profile subdirectory itself. Passing Profiles-Display
             // here made every cold start fail before the ADB bridge existed.
@@ -217,7 +223,7 @@ internal static class WsaClient
             if (File.Exists(disk)) args += " --disk " + Quote(disk);
             return Process.Start(new ProcessStartInfo(host, args) {
                 UseShellExecute=true, Verb="runas", WindowStyle=ProcessWindowStyle.Hidden,
-                WorkingDirectory=runtime
+                WorkingDirectory=backendRoot
             });
         }
 #if WSA_OPTIMAL_TEST
