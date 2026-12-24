@@ -178,8 +178,6 @@ internal static class WsaClient
 
     static string ResolveDisk(string runtime)
     {
-        string raw = Path.Combine(runtime, "Android.raw");
-        if (File.Exists(raw)) return raw;
         string[] pointers = {
             Path.Combine(runtime, "WSA.vulkan.disk"),
             Path.Combine(Directory.GetParent(runtime).FullName, "WSA.vulkan.disk")
@@ -197,6 +195,8 @@ internal static class WsaClient
               catch (UnauthorizedAccessException) {}
               catch (ArgumentException) {}
         }
+        string raw = Path.Combine(runtime, "Android.raw");
+        if (File.Exists(raw)) return raw;
         return null;
     }
 
